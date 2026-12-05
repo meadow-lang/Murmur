@@ -338,7 +338,7 @@ fun connectLoop (run : Run) (s : Session) (resuming : Bool) (wait : Int) : Resul
       let g = if identifying and gap > 0 then Time.sleep gap else () in
       let target =
         if resuming and not run.named and not (trusted s.resumeUrl) then G.forgetResumeUrl s else s
-      in match Ws.connect (G.connectUrl target run.gateway resuming) with
+      in match Ws.connectWith gatewayConfig (G.connectUrl target run.gateway resuming) with
          | Err e ->
              (let u =
                 Log.warn "gateway: cannot connect: ${redact run.bot.token (Ws.errorMessage e)}"
@@ -543,3 +543,7 @@ fun registerCommands (run : Run) : Run ! Eff =
          | Just (Err e) -> Log.error "commands: not registered: ${errorMessage e}"
          | None -> ())
   in run
+
+-- How the gateway's WebSocket is opened: messages of up to 16 MiB, since a
+-- large guild's GUILD_CREATE can be several.
+def gatewayConfig : Ws.Config = { Ws.defaults | maxMessage = 16777216 }
