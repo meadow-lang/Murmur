@@ -12,6 +12,6 @@ tree = "92849f0e38ebba775c969fa3f95b974d539a31db"
 
 [[package]]
 name = "WebSocket"
-source = "git+https://github.com/meadow-lang/WebSocket?branch=initial"
-rev = "603e915fb77e9d55fe89001da11464194516dd3a"
+source = "git+https://github.com/meadow-lang/WebSocket?branch=master"
+rev = "9c728302315adc79a82ba550b6663c82514343fa"
 tree = "6edd9ce75e3c5e344c456ec0170938e61cf40ff2"
