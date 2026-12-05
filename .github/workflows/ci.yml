@@ -45,9 +45,13 @@ jobs:
           clang --version
 
       - name: Format
-        run: meadow fmt --check src
+        run: meadow fmt --check src examples
 
       - name: Test (Glade)
         run: meadow test
       - name: Test (Silo)
         run: meadow test --runtime silo
+
+      # Built, never run: it would need a bot's token, and Discord.
+      - name: Build the example
+        run: meadow build examples/PingPong
