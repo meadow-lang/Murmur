@@ -7,11 +7,12 @@
 use Std.Json as J
 use Std.Json (Json)
 use Std.Collections.Vector as V
+use Std.String as S
 use Std.Net (Net)
 use Std.Time (Time)
 use Murmur.Rest (Rest, Error, call)
 use Murmur.Context (Context)
-use Murmur.Rest.Error (Malformed)
+use Murmur.Rest.Error (Malformed, Refused)
 use Murmur.Decode (str, int, obj)
 use Murmur.Model (
   Id, Message, Channel, Guild, Content, Interaction, messageOf, channelOf, guildOf, contentJson,
@@ -21,6 +22,35 @@ use Murmur.Secret (reveal)
 
 fun mapOk (f : Json -> a) (r : Result Error Json) : Result Error a =
   match r with | Ok j -> Ok (f j) | Err e -> Err e
+
+-- `go ()`, if `ids` are snowflakes and `tokens` are tokens; otherwise
+-- `Refused`, and nothing sent. Text that is neither could make a path that
+-- is another one: `../../channels/1/messages`.
+fun guard (ids : [String]) (tokens : [String]) (go : () -> Result Error a ! e)
+    : Result Error a ! e =
+  match V.find (\x -> not (snowflake x)) ids with
+  | Just bad -> Err (Refused "`${S.take bad 40}` is not an id")
+  | None ->
+      if V.any (\t -> not (tokenLike t)) tokens then
+        Err (Refused "an interaction's token that is not one")
+      else go ()
+
+fun snowflake (x : String) : Bool =
+  S.byteLength x > 0 and S.byteLength x <= 20 and V.all (\c -> c >= '0' and c <= '9') (S.chars x)
+
+fun tokenLike (t : String) : Bool =
+  S.byteLength t > 0
+    and t != "."
+    and t != ".."
+    and V.all
+      (\c ->
+        (c >= 'a' and c <= 'z')
+          or (c >= 'A' and c <= 'Z')
+          or (c >= '0' and c <= '9')
+          or c == '.'
+          or c == '_'
+          or c == '-')
+      (S.chars t)
 
 fun done (r : Result Error Json) : Result Error () = match r with | Ok _ -> Ok () | Err e -> Err e
 
@@ -59,7 +89,10 @@ fun done (r : Result Error Json) : Result Error () = match r with | Ok _ -> Ok (
 
 @pub fun createMessage (ctx : Context) (channel : Id) (c : Content)
     : Result Error Message ! { Net, Time, Thread | e } =
-  mapOk messageOf (call ctx.rest "POST" "/channels/${channel}/messages" (Just (contentJson c)))
+  mapOk
+    messageOf
+    (guard [channel] [] (\() ->
+       call ctx.rest "POST" "/channels/${channel}/messages" (Just (contentJson c))))
 
 -- `c`, as a reply to `m`, in its channel.
 @pub fun reply (ctx : Context) (m : Message) (c : Content)
@@ -70,20 +103,23 @@ fun done (r : Result Error Json) : Result Error () = match r with | Ok _ -> Ok (
     : Result Error Message ! { Net, Time, Thread | e } =
   mapOk
     messageOf
-    (call ctx.rest "PATCH" "/channels/${channel}/messages/${message}" (Just (contentJson c)))
+    (guard [channel, message] [] (\() ->
+       call ctx.rest "PATCH" "/channels/${channel}/messages/${message}" (Just (contentJson c))))
 
 @pub fun deleteMessage (ctx : Context) (channel : Id) (message : Id)
     : Result Error () ! { Net, Time, Thread | e } =
-  done (call ctx.rest "DELETE" "/channels/${channel}/messages/${message}" None)
+  done
+    (guard [channel, message] [] (\() ->
+       call ctx.rest "DELETE" "/channels/${channel}/messages/${message}" None))
 
 -- --- channels and guilds -----------------------------------------------------
 
 @pub fun getChannel (ctx : Context) (channel : Id)
     : Result Error Channel ! { Net, Time, Thread | e } =
-  mapOk channelOf (call ctx.rest "GET" "/channels/${channel}" None)
+  mapOk channelOf (guard [channel] [] (\() -> call ctx.rest "GET" "/channels/${channel}" None))
 
 @pub fun getGuild (ctx : Context) (guild : Id) : Result Error Guild ! { Net, Time, Thread | e } =
-  mapOk guildOf (call ctx.rest "GET" "/guilds/${guild}" None)
+  mapOk guildOf (guard [guild] [] (\() -> call ctx.rest "GET" "/guilds/${guild}" None))
 
 -- --- application commands ---------------------------------------------------
 
@@ -94,7 +130,8 @@ fun done (r : Result Error Json) : Result Error () = match r with | Ok _ -> Ok (
     : Result Error [Json] ! { Net, Time, Thread | e } =
   mapOk
     asList
-    (call ctx.rest "PUT" "/applications/${application}/commands" (Just (J.jArray commands)))
+    (guard [application] [] (\() ->
+       call ctx.rest "PUT" "/applications/${application}/commands" (Just (J.jArray commands))))
 
 -- The same for one guild's commands, which show at once: what to develop
 -- with.
@@ -102,11 +139,12 @@ fun done (r : Result Error Json) : Result Error () = match r with | Ok _ -> Ok (
     : Result Error [Json] ! { Net, Time, Thread | e } =
   mapOk
     asList
-    (call
-       ctx.rest
-       "PUT"
-       "/applications/${application}/guilds/${guild}/commands"
-       (Just (J.jArray commands)))
+    (guard [application, guild] [] (\() ->
+       call
+         ctx.rest
+         "PUT"
+         "/applications/${application}/guilds/${guild}/commands"
+         (Just (J.jArray commands))))
 
 fun asList (j : Json) : [Json] = match J.asArray j with | Just xs -> xs | None -> []
 
@@ -123,11 +161,12 @@ fun callback (ctx : Context) (i : Interaction) (kind : Int) (d : Maybe Json)
     | Just x -> [("type", J.jInt kind), ("data", x)]
     | None -> [("type", J.jInt kind)]
   in done
-       (call
-          ctx.rest
-          "POST"
-          "/interactions/${i.id}/${reveal i.token}/callback"
-          (Just (J.jObject fields)))
+       (guard [i.id] [reveal i.token] (\() ->
+          call
+            ctx.rest
+            "POST"
+            "/interactions/${i.id}/${reveal i.token}/callback"
+            (Just (J.jObject fields))))
 
 -- Answer with a message.
 @pub fun respond (ctx : Context) (i : Interaction) (c : Content)
@@ -152,24 +191,31 @@ fun callback (ctx : Context) (i : Interaction) (kind : Int) (d : Maybe Json)
     : Result Error Message ! { Net, Time, Thread | e } =
   mapOk
     messageOf
-    (call
-       ctx.rest
-       "PATCH"
-       "/webhooks/${i.applicationId}/${reveal i.token}/messages/@original"
-       (Just (contentJson c)))
+    (guard [i.applicationId] [reveal i.token] (\() ->
+       call
+         ctx.rest
+         "PATCH"
+         "/webhooks/${i.applicationId}/${reveal i.token}/messages/@original"
+         (Just (contentJson c))))
 
 @pub fun deleteReply (ctx : Context) (i : Interaction)
     : Result Error () ! { Net, Time, Thread | e } =
   done
-    (call
-       ctx.rest
-       "DELETE"
-       "/webhooks/${i.applicationId}/${reveal i.token}/messages/@original"
-       None)
+    (guard [i.applicationId] [reveal i.token] (\() ->
+       call
+         ctx.rest
+         "DELETE"
+         "/webhooks/${i.applicationId}/${reveal i.token}/messages/@original"
+         None))
 
 -- Another message, after the answer.
 @pub fun followUp (ctx : Context) (i : Interaction) (c : Content)
     : Result Error Message ! { Net, Time, Thread | e } =
   mapOk
     messageOf
-    (call ctx.rest "POST" "/webhooks/${i.applicationId}/${reveal i.token}" (Just (contentJson c)))
+    (guard [i.applicationId] [reveal i.token] (\() ->
+       call
+         ctx.rest
+         "POST"
+         "/webhooks/${i.applicationId}/${reveal i.token}"
+         (Just (contentJson c))))

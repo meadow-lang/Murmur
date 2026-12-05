@@ -10,6 +10,7 @@ The spec-watch workflow posts it as an issue. Standard library only.
 """
 
 import json
+import re
 import sys
 import urllib.request
 
@@ -39,6 +40,25 @@ def canon(x):
     return json.dumps(x, sort_keys=True)
 
 
+def code(text):
+    """`text` as an inline code span, whatever is in it: the spec is
+    Discord's, and nothing in it may become Markdown, a link or a mention.
+
+    Line breaks become spaces; each @ is followed by a zero-width joiner, so
+    that no @name pings anyone; and the fence is one backtick longer than the
+    longest run of backticks inside, padded with spaces where the text starts
+    or ends with one."""
+    t = " ".join(str(text).split())[:200]
+    t = t.replace("@", "@\u200d")
+    longest, run = 0, 0
+    for ch in t:
+        run = run + 1 if ch == "`" else 0
+        longest = max(longest, run)
+    fence = "`" * (longest + 1)
+    pad = " " if t.startswith("`") or t.endswith("`") or t == "" else ""
+    return f"{fence}{pad}{t}{pad}{fence}"
+
+
 def describe(x):
     """A property's type, briefly: its $ref, its type, or its alternatives."""
     if not isinstance(x, dict):
@@ -62,26 +82,26 @@ def schema_changes(old, new):
     out = []
     op, np = old.get("properties", {}), new.get("properties", {})
     for k in sorted(set(np) - set(op)):
-        out.append(f"- added `{k}`: {describe(np[k])}")
+        out.append(f"- added {code(k)}: {code(describe(np[k]))}")
     for k in sorted(set(op) - set(np)):
-        out.append(f"- **removed** `{k}`")
+        out.append(f"- **removed** {code(k)}")
     for k in sorted(set(op) & set(np)):
         if canon(op[k]) != canon(np[k]):
             a, b = describe(op[k]), describe(np[k])
-            out.append(f"- changed `{k}`: {a} → {b}" if a != b else f"- changed `{k}` (details)")
+            out.append(f"- changed {code(k)}: {code(a)} → {code(b)}" if a != b else f"- changed {code(k)} (details)")
     oreq, nreq = set(old.get("required", [])), set(new.get("required", []))
     for k in sorted(nreq - oreq):
-        out.append(f"- `{k}` is now **required**")
+        out.append(f"- {code(k)} is now **required**")
     for k in sorted(oreq - nreq):
-        out.append(f"- `{k}` is no longer required")
+        out.append(f"- {code(k)} is no longer required")
     oe = [canon(x.get("const")) for x in old.get("oneOf", []) if isinstance(x, dict) and "const" in x]
     ne = [canon(x.get("const")) for x in new.get("oneOf", []) if isinstance(x, dict) and "const" in x]
     for v in ne:
         if v not in oe:
-            out.append(f"- new value {v}")
+            out.append(f"- new value {code(v)}")
     for v in oe:
         if v not in ne:
-            out.append(f"- **value {v} removed**")
+            out.append(f"- **value {code(v)} removed**")
     if not out and canon(old) != canon(new):
         out.append("- changed in its details (descriptions, formats or constraints)")
     return out
@@ -91,13 +111,16 @@ def op_changes(old, new):
     out = []
     for part in ("parameters", "requestBody", "responses", "deprecated", "security"):
         if canon(old.get(part)) != canon(new.get(part)):
-            out.append(f"- its `{part}` changed")
+            out.append(f"- its {code(part)} changed")
     if not out and canon(old) != canon(new):
         out.append("- changed in its details (descriptions or examples)")
     return out
 
 
 def main(pinned, latest, used_path):
+    for sha in (pinned, latest):
+        if not re.fullmatch(r"[0-9a-f]{40}", sha):
+            sys.exit(f"not a commit: {sha!r}")
     old, new = fetch(pinned), fetch(latest)
     ops, schemas = used(used_path)
     lines = [
@@ -108,35 +131,35 @@ def main(pinned, latest, used_path):
     ]
     ov, nv = old.get("info", {}).get("version"), new.get("info", {}).get("version")
     if ov != nv:
-        lines += [f"**The API version changed: {ov} → {nv}.**", ""]
+        lines += [f"**The API version changed: {code(ov)} → {code(nv)}.**", ""]
 
     touched = []
     for method, path in ops:
         a = old.get("paths", {}).get(path, {}).get(method)
         b = new.get("paths", {}).get(path, {}).get(method)
         if a is None and b is None:
-            touched.append((f"`{method.upper()} {path}`", ["- in neither spec: is spec/USED right?"]))
+            touched.append((code(f"{method.upper()} {path}"), ["- in neither spec: is spec/USED right?"]))
         elif b is None:
-            touched.append((f"`{method.upper()} {path}`", ["- **removed**"]))
+            touched.append((code(f"{method.upper()} {path}"), ["- **removed**"]))
         elif a is None:
-            touched.append((f"`{method.upper()} {path}`", ["- added"]))
+            touched.append((code(f"{method.upper()} {path}"), ["- added"]))
         else:
             c = op_changes(a, b)
             if c:
-                touched.append((f"`{method.upper()} {path}`", c))
+                touched.append((code(f"{method.upper()} {path}"), c))
     osch, nsch = old.get("components", {}).get("schemas", {}), new.get("components", {}).get("schemas", {})
     for name in schemas:
         a, b = osch.get(name), nsch.get(name)
         if a is None and b is None:
-            touched.append((f"schema `{name}`", ["- in neither spec: is spec/USED right?"]))
+            touched.append(("schema " + code(name), ["- in neither spec: is spec/USED right?"]))
         elif b is None:
-            touched.append((f"schema `{name}`", ["- **removed**"]))
+            touched.append(("schema " + code(name), ["- **removed**"]))
         elif a is None:
-            touched.append((f"schema `{name}`", ["- added"]))
+            touched.append(("schema " + code(name), ["- added"]))
         else:
             c = schema_changes(a, b)
             if c:
-                touched.append((f"schema `{name}`", c))
+                touched.append(("schema " + code(name), c))
 
     lines.append("## What Murmur uses")
     lines.append("")
@@ -162,7 +185,7 @@ def main(pinned, latest, used_path):
     ]
     for title, items in (("New paths", added), ("Removed paths", removed), ("New schemas", sadded)):
         if items:
-            shown = ", ".join(f"`{x}`" for x in items[:40])
+            shown = ", ".join(code(x) for x in items[:40])
             more = f" and {len(items) - 40} more" if len(items) > 40 else ""
             lines += [f"{title}: {shown}{more}", ""]
     lines += [

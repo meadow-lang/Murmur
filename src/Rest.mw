@@ -1,11 +1,15 @@
 -- Discord's HTTP API: one request at a time, authorised, within the rate
 -- limits, and answered with JSON or a typed error.
 --
--- Every request carries `Authorization: Bot <token>` and a User-Agent of
--- the form Discord asks for, `DiscordBot (url, version)`. Before it goes, it
--- waits for its bucket and for the global limit (`Murmur.RateLimit`); after
--- it, the response's headers update what is known. A 429 is waited out and
--- the request sent again, up to `retries` times.
+-- Every request carries a User-Agent of the form Discord asks for,
+-- `DiscordBot (url, version)`, and `Authorization: Bot <token>` -- but an
+-- interaction's callback and a webhook's with its token, which carry their
+-- own. Before it goes, it waits for its bucket and for the global limit
+-- (`Murmur.RateLimit`); after it, the response's headers update what is
+-- known. A 429 is waited out and the request sent again, up to `retries`
+-- times; a wait that would go past the request's `patience` is
+-- `RateLimited` at once. A path or a header that could be read as more than
+-- it is is `Refused`, unsent.
 --
 -- The limits are kept in a `TVar`, so every thread that has the same `Rest`
 -- -- each event's handler has it, in its `Context` -- waits on the same
@@ -48,6 +52,10 @@ use Murmur.RateLimit (Limits)
   | Malformed String
   -- The gateway closed and cannot be reconnected to: its close code and why.
   | Gateway Int String
+  -- A request this package will not send: an id that is not a snowflake, a
+  -- token or a header with what does not belong in one -- a line break, a
+  -- `/`, a space -- which could make it another request.
+  | Refused String
 
 use Error.*
 
@@ -62,6 +70,7 @@ use Error.*
   | Transport why -> "no answer: ${why}"
   | Malformed why -> "an unexpected answer: ${why}"
   | Gateway code why -> "the gateway closed (${show code}): ${why}"
+  | Refused why -> "not sent: ${why}"
 
 -- A client of Discord's HTTP API.
 @pub record Rest = {
@@ -72,7 +81,10 @@ use Error.*
   agent : String,
   limits : TVar Limits,
   -- How many times a request that met a 429 is sent again.
-  retries : Int
+  retries : Int,
+  -- The longest, in milliseconds, a request waits for the rate limits in
+  -- all: a wait that would go past it is `RateLimited` at once.
+  patience : Int
 }
 
 -- The version of the API this package is written against.
@@ -89,7 +101,14 @@ use Error.*
 
 -- A client for `token` of the API at `base`: a test's server, a proxy.
 @pub fun restAt (base : String) (t : Token) : Rest ! { Thread | e } =
-  Rest { token = t, base, agent = userAgent, limits = Stm.newTVarIO RL.fresh, retries = 3 }
+  Rest {
+    token = t,
+    base,
+    agent = userAgent,
+    limits = Stm.newTVarIO RL.fresh,
+    retries = 3,
+    patience = RL.maxWait
+  }
 
 -- Milliseconds by the monotonic clock.
 fun clock () : Int ! { Time | e } = Time.monotonic () / 1000000
@@ -102,7 +121,9 @@ fun clock () : Int ! { Time | e } = Time.monotonic () / 1000000
     : Result Error Json ! { Net, Time, Thread | e } =
   callWith r method path body []
 
--- The same, with more headers: an `X-Audit-Log-Reason`.
+-- The same, with more headers: an `X-Audit-Log-Reason`, which is
+-- percent-encoded as Discord asks. A path or a header that could be read as
+-- more than it is -- a line break, a space, a `..` -- is `Refused`, unsent.
 @pub fun callWith
     (r : Rest)
     (method : String)
@@ -110,7 +131,71 @@ fun clock () : Int ! { Time | e } = Time.monotonic () / 1000000
     (body : Maybe Json)
     (extra : [(String, String)])
     : Result Error Json ! { Net, Time, Thread | e } =
-  attempt r method path body extra (RL.routeOf method path) (RL.majorOf path) 0
+  match checkRequest method path extra with
+  | Just why -> Err (Refused (redact r.token why))
+  | None ->
+      (let headers = V.map encodeReason extra in
+       let deadline = clock () + r.patience in
+       attempt r method path body headers (RL.routeOf method path) (RL.majorOf path) 0 deadline)
+
+-- Why a request may not go as it is, if it may not.
+fun checkRequest (method : String) (path : String) (extra : [(String, String)]) : Maybe String =
+  let cut = M.unwrapOr (S.byteLength path) (S.indexOf "?" path) in
+  let segs = V.drop (S.split "/" (S.take path cut)) 1 in
+  if method == "" or not (V.all (\c -> c >= 'A' and c <= 'Z') (S.chars method)) then
+    Just "the method `${method}`"
+  else if not (S.startsWith "/" path) then Just "a path that does not start with `/`"
+  else if V.any
+    (\g -> g == "" or g == "." or g == ".." or not (V.all segmentChar (S.chars g)))
+    segs then Just "a path segment that is not an id, a name or a token: `${S.take path cut}`"
+  else if not (V.all queryChar (S.chars (S.drop path cut))) then
+    Just "a query with a space or a control character"
+  else
+    V.foldl
+      (\found h ->
+        match (found, h) with
+        | (Just why, _) -> Just why
+        | (None, (n, v)) ->
+            if n == "" or not (V.all tokenChar (S.chars n)) then Just "the header name `${n}`"
+            else if V.any (\c -> charCode c < 32 or charCode c == 127) (S.chars v) then
+              Just "a line break or a control character in the header `${n}`"
+            else None)
+      None
+      extra
+
+fun segmentChar (c : Char) : Bool =
+  (c >= 'a' and c <= 'z')
+    or (c >= 'A' and c <= 'Z')
+    or (c >= '0' and c <= '9')
+    or c == '-'
+    or c == '_'
+    or c == '.'
+    or c == '@'
+    or c == '~'
+
+fun tokenChar (c : Char) : Bool = segmentChar c and c != '@' and c != '.'
+
+fun queryChar (c : Char) : Bool = charCode c > 32 and charCode c < 127
+
+-- An `X-Audit-Log-Reason` header with its value percent-encoded.
+fun encodeReason (h : (String, String)) : (String, String) =
+  match h with
+  | (n, v) -> if S.toLower n == "x-audit-log-reason" then (n, percentEncode v) else (n, v)
+
+-- Every byte but the unreserved ones (RFC 3986) as `%XX`.
+@pub fun percentEncode (s : String) : String =
+  let b = stringToBytes s in
+  S.concatAll (V.map (\i -> escapeByte (toInt (arrayGet b i))) (V.range 0 (arrayLen b)))
+
+fun escapeByte (c : Int) : String =
+  if (c >= 97 and c <= 122)
+    or (c >= 65 and c <= 90)
+    or (c >= 48 and c <= 57)
+    or c == 45
+    or c == 46
+    or c == 95
+    or c == 126 then bytesToString (bytesPush bytesEmpty c)
+  else "%" ++ S.toUpper (bytesToHex (bytesPush bytesEmpty c))
 
 fun attempt
     (r : Rest)
@@ -121,10 +206,13 @@ fun attempt
     (route : String)
     (major : String)
     (tries : Int)
+    (deadline : Int)
     : Result Error Json ! { Net, Time, Thread | e } =
   let now = clock () in
   let wait = Stm.atomically (\() -> takeTurn r.limits route major now) in
-  if wait > 0 then (let s = Time.sleep wait in attempt r method path body extra route major tries)
+  if wait > 0 then
+    (if now + wait > deadline then Err (RateLimited wait)
+     else (let s = Time.sleep wait in attempt r method path body extra route major tries deadline))
   else
     match exchange r method path body extra with
     | Err why -> Err (Transport (redact r.token why))
@@ -140,12 +228,14 @@ fun attempt
              Stm.modifyTVar r.limits (\l ->
                RL.observe l route major resp.status resp.headers retryAfter global now))
          in if resp.status == 429 then
-              (if tries < r.retries then attempt r method path body extra route major (tries + 1)
-               else Err (RateLimited (max retryAfter 1)))
+              (if tries < r.retries then
+                 attempt r method path body extra route major (tries + 1) deadline
+               else Err (RateLimited (max (RL.clampWait retryAfter) 1)))
             else if resp.status >= 200 and resp.status < 300 then
               (match parsed with
                | Ok j -> Ok j
-               | Err why -> Err (Malformed "the body is not JSON: ${why}"))
+               | Err why ->
+                   Err (Malformed (redact r.token "the body is not JSON: ${S.take why 200}")))
             else Err (failure r resp.status json text))
 
 -- A turn for a request on `route`: 0 when it may go, counted; or how long
@@ -158,13 +248,15 @@ fun takeTurn (limits : TVar Limits) (route : String) (major : String) (now : Int
 
 -- An error status, as an error.
 fun failure (r : Rest) (status : Int) (json : Json) (text : String) : Error =
-  let message = if str "message" json != "" then str "message" json else S.take text 200 in
+  let message = if str "message" json != "" then str "message" json else text in
   let details =
     match field "errors" json with
     | Just e -> " ${J.render e}"
     | None -> ""
   in
-  let said = redact r.token (message ++ details) in
+  -- Redacted whole, then cut short: cut first, a token across the cut
+  -- would be half shown.
+  let said = S.take (redact r.token (message ++ details)) 400 in
   if status == 401 then Unauthorized said else Http status (int "code" json) said
 
 -- --- the wire ----------------------------------------------------------------
@@ -209,12 +301,8 @@ fun exchange
                  in
                  let headers =
                    V.concat [
-                     [
-                       ("Host", host),
-                       ("User-Agent", r.agent),
-                       ("Authorization", "Bot ${reveal r.token}"),
-                       ("Connection", "close")
-                     ],
+                     [("Host", host), ("User-Agent", r.agent), ("Connection", "close")],
+                     (if needsAuth path then [("Authorization", "Bot ${reveal r.token}")] else []),
                      typed,
                      sized,
                      extra
@@ -233,6 +321,14 @@ fun exchange
                  in
                  let c = Net.close s in
                  got)))
+
+-- Whether a path is the bot's to authorise. An interaction's callback and a
+-- webhook's with its token are authorised by that token, in the path, and
+-- are sent without the bot's.
+@pub fun needsAuth (path : String) : Bool =
+  let segs = S.split "/" path in
+  not (V.getOr "" segs 1 == "interactions")
+    and not (V.getOr "" segs 1 == "webhooks" and V.len segs >= 4)
 
 fun lines (headers : [(String, String)]) : String =
   S.concatAll (V.map (\h -> match h with | (n, v) -> "${n}: ${v}\r\n") headers)

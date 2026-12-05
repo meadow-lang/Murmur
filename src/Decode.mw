@@ -26,10 +26,12 @@ use Std.Collections.Vector as V
 @pub fun int (key : String) (v : Json) : Int = M.unwrapOr 0 (M.andThen J.asInt (field key v))
 
 -- The number at `key` in milliseconds, it being in seconds, or 0: what
--- `retry_after` is.
+-- `retry_after` is. Clamped to a minute before it is multiplied, so that a
+-- number of any size -- 1e300, a negative one, not a number -- is a wait of
+-- 0 to 60000.
 @pub fun millis (key : String) (v : Json) : Int =
   match M.andThen J.asFloat (field key v) with
-  | Just x -> floor (x * 1000.0 + 0.999)
+  | Just x -> if x >= 60.0 then 60000 else if x > 0.0 then floor (x * 1000.0 + 0.999) else 0
   | None -> 0
 
 -- The boolean at `key`, or `False`.

@@ -9,7 +9,7 @@ use Std.Http (Request, Response)
 use Std.Time as Time
 use Std.Collections.Vector as V
 use Murmur.Secret (token)
-use Murmur.Rest (Rest, Error, restAt, userAgent, errorMessage)
+use Murmur.Rest (Rest, Error, restAt, userAgent, errorMessage, callWith)
 use Murmur.Rest.Error.*
 use Murmur.Api
 use Murmur.Context (detached)
@@ -54,11 +54,11 @@ fun headerOf (name : String) (req : Request) : String =
           "{\"message\":\"Invalid Form Body\",\"code\":50035,\"errors\":{\"content\":{\"_errors\":[{\"code\":\"BASE_TYPE_MAX_LENGTH\"}]}}}"
       else if req.path == "/channels/401" then
         json 401 "{\"message\":\"401: Unauthorized\",\"code\":0}"
-      else if req.path == "/channels/bad" then json 200 "not json"
+      else if req.path == "/channels/777" then json 200 "not json"
       else json 500 "")
   in
   let r = detached (restAt api.base (token secret)) "" in
-  let results = V.map (\c -> getChannel r c) ["404", "403", "401", "bad"] in
+  let results = V.map (\c -> getChannel r c) ["404", "403", "401", "777"] in
   let invalid = getChannel r "400" in
   let x = shutdown api in
   let a =
@@ -189,6 +189,11 @@ def interaction : Interaction =
       ]
       "the endpoints"
   in
+  let unauthorised =
+    assertTrue
+      (V.all (\(q : Request) -> headerOf "Authorization" q == "") seen)
+      "none carries the bot's token"
+  in
   let bodies = V.map bodyOf seen in
   let h =
     assertEq (J.get "type" (V.getOr (J.jNull ()) bodies 0)) (Just (J.jInt 4)) "a message, at once"
@@ -240,3 +245,76 @@ def interaction : Interaction =
           maxConcurrency = 1
         }))
     "GET /gateway/bot"
+
+-- What could make a request into another is refused before anything is
+-- sent: a header with a line break, a token that is a path, an id that is
+-- not one, a request line in a path.
+@test fun injectionIsRefused () =
+  let api = fakeApi (\n req -> json 200 sentMessage) in
+  let ctx = detached (restAt api.base (token secret)) "" in
+  let header =
+    callWith
+      ctx.rest
+      "DELETE"
+      "/channels/1/messages/2"
+      None
+      [("X-Audit-Log-Reason", "spam\r\nX-Injected: yes")]
+  in
+  let walker =
+    interactionOf
+      (J.jObject [
+         ("id", J.jString "1"),
+         ("application_id", J.jString "2"),
+         ("token", J.jString "../../../channels/42/messages?x=")
+       ])
+  in
+  let traversal = respond ctx walker (text "hi") in
+  let badId = createMessage ctx "42/../../guilds/1" (text "hi") in
+  let spaced = callWith ctx.rest "GET" "/channels/1 HTTP/1.1\r\nX: y" None [] in
+  let seen = requests api in
+  let x = shutdown api in
+  let a = assertTrue (refused header) "a line break in a header" in
+  let b = assertTrue (refused traversal) "a token that walks up the path" in
+  let c = assertTrue (refused badId) "an id that is not one" in
+  let d = assertTrue (refused spaced) "a request line in the path" in
+  assertEq (V.len seen) 0 "nothing reached the server"
+
+fun refused (r : Result Error a) : Bool = match r with | Err (Refused _) -> True | _ -> False
+
+-- An audit log reason goes percent-encoded, as Discord asks.
+@test fun anAuditReasonIsEncoded () =
+  let api = fakeApi (\n req -> Http.text 204 "") in
+  let ctx = detached (restAt api.base (token secret)) "" in
+  let r =
+    callWith ctx.rest "DELETE" "/channels/1/messages/2" None [("X-Audit-Log-Reason", "spam, über")]
+  in
+  let seen = requests api in
+  let x = shutdown api in
+  assertEq
+    (V.map (\(q : Request) -> headerOf "X-Audit-Log-Reason" q) seen)
+    ["spam%2C%20%C3%BCber"]
+    "encoded"
+
+-- A retry_after of any size is a minute at most, and a wait past the
+-- request's patience is `RateLimited` at once rather than slept.
+@test fun aHugeRetryAfterDoesNotHang () =
+  let api =
+    fakeApi (\n req -> json 429 "{\"message\":\"no\",\"retry_after\":1e300,\"global\":true}")
+  in
+  let r = { (restAt api.base (token secret)) | patience = 2000 } in
+  let ctx = detached r "" in
+  let (first, took) = Time.timed (\() -> getChannel ctx "1") in
+  let (second, took2) = Time.timed (\() -> getGuild ctx "2") in
+  let x = shutdown api in
+  let a =
+    assertTrue
+      (match first with
+       | Err (RateLimited ms) -> ms > 59000 and ms <= 60000
+       | _ -> False)
+      "a minute, not 1e300 seconds"
+  in
+  let b =
+    assertTrue
+      (match second with | Err (RateLimited _) -> True | _ -> False)
+      "every route held, and not slept"
+  in assertTrue (took + took2 < 1000000000) "both at once"

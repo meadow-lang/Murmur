@@ -24,7 +24,7 @@ use Murmur.Intent (Intent)
 use Murmur.Context (Context, stop, setPresence)
 use Murmur.Command (Command, slash, withOption, stringOption, required, argText)
 use Murmur.Api (respond, defer, followUp)
-use Murmur.Model (Message, text)
+use Murmur.Model (Message, Interaction, text)
 use Murmur.Rest (Error, errorMessage)
 use Murmur.Rest.Error (Gateway)
 use Murmur.Tests.Fake
@@ -43,14 +43,14 @@ fun readyData (url : String) : Json =
       "user",
       J.jObject [("id", J.jString "1"), ("username", J.jString "murmur"), ("bot", J.jBool True)]
     ),
-    ("application", J.jObject [("id", J.jString "app")]),
+    ("application", J.jObject [("id", J.jString "100")]),
     ("guilds", J.jArray [])
   ]
 
 fun messageData (content : String) : Json =
   J.jObject [
-    ("id", J.jString "m1"),
-    ("channel_id", J.jString "c1"),
+    ("id", J.jString "500"),
+    ("channel_id", J.jString "400"),
     ("content", J.jString content),
     ("author", J.jObject [("id", J.jString "2"), ("username", J.jString "ann")])
   ]
@@ -212,11 +212,11 @@ def slow : Command =
 fun interactionData (id : String) (tok : String) (name : String) (options : [Json]) : Json =
   J.jObject [
     ("id", J.jString id),
-    ("application_id", J.jString "app"),
+    ("application_id", J.jString "100"),
     ("type", J.jInt 2),
     ("token", J.jString tok),
-    ("channel_id", J.jString "c1"),
-    ("guild_id", J.jString "g1"),
+    ("channel_id", J.jString "400"),
+    ("guild_id", J.jString "300"),
     (
       "member",
       J.jObject [("user", J.jObject [("id", J.jString "2"), ("username", J.jString "ann")])]
@@ -239,14 +239,14 @@ fun commands (l : Listener) (url : String) (seen : TVar [Request]) : [Request] !
       (let a = hello ws 5000 in
        let (ident, ws) = hearOp ws 2 in
        let b = dispatchTo ws 1 "READY" (readyData url) in
-       let c = dispatchTo ws 2 "INTERACTION_CREATE" (interactionData "i1" "tok1" "ping" []) in
+       let c = dispatchTo ws 2 "INTERACTION_CREATE" (interactionData "201" "tok1" "ping" []) in
        let d =
          dispatchTo
            ws
            3
            "INTERACTION_CREATE"
            (interactionData
-              "i2"
+              "202"
               "tok2"
               "slow"
               [J.jObject [
@@ -267,13 +267,13 @@ fun commands (l : Listener) (url : String) (seen : TVar [Request]) : [Request] !
         json
           200
           (if req.method == "PUT" then "[]"
-           else "{\"id\":\"m9\",\"channel_id\":\"c1\",\"content\":\"x\"}"))
+           else "{\"id\":\"9\",\"channel_id\":\"400\",\"content\":\"x\"}"))
   in
   let (l, url) = gatewayListener () in
   let events = Stm.newTVarIO [] in
   let seen = api.seen in
   let server = Thread.spawn (\() -> commands l url seen) in
-  let b = testBot url events |> withApi api.base |> withCommands [ping, slow] |> registerIn "g1" in
+  let b = testBot url events |> withApi api.base |> withCommands [ping, slow] |> registerIn "300" in
   let result = Thread.timeout 20000 (\() -> run b) in
   let reqs = Thread.await server in
   let x = shutdown api in
@@ -283,18 +283,18 @@ fun commands (l : Listener) (url : String) (seen : TVar [Request]) : [Request] !
   let c =
     assertTrue
       (has
-         "PUT /applications/app/guilds/g1/commands [{\"name\":\"ping\",\"description\":\"Replies with pong\",\"type\":1,\"options\":[]},{\"name\":\"slow\"")
+         "PUT /applications/100/guilds/300/commands [{\"name\":\"ping\",\"description\":\"Replies with pong\",\"type\":1,\"options\":[]},{\"name\":\"slow\"")
       "both commands registered in the guild, from their declarations"
   in
   let d =
     assertTrue
-      (has "POST /interactions/i1/tok1/callback {\"type\":4,\"data\":{\"content\":\"pong\"")
+      (has "POST /interactions/201/tok1/callback {\"type\":4,\"data\":{\"content\":\"pong\"")
       "ping answered"
   in
-  let e = assertTrue (has "POST /interactions/i2/tok2/callback {\"type\":5}") "slow deferred" in
+  let e = assertTrue (has "POST /interactions/202/tok2/callback {\"type\":5}") "slow deferred" in
   let f =
     assertTrue
-      (has "POST /webhooks/app/tok2 {\"content\":\"tea is done\"")
+      (has "POST /webhooks/100/tok2 {\"content\":\"tea is done\"")
       "then followed up, with its argument"
   in
   let seenEvents = awaitEvents events 3 40 in
@@ -332,3 +332,99 @@ fun presence (l : Listener) (url : String) : [String] ! Eff =
   let script = Thread.await server in
   let a = assertEq script ["presence idle", "closed 1000"] "a presence, then a clean close" in
   assertEq (gaveUpWith result) 0 "and run answered Ok"
+
+-- --- patience ----------------------------------------------------------------
+
+fun nowMs () : Int ! Eff = Time.monotonic () / 1000000
+
+-- Until `until`, each connection is turned away -- with 4009 after its
+-- IDENTIFY, or with 4000 before anything -- and then one with 4004: how many
+-- connections there were.
+fun churn (l : Listener) (until : Int) (afterIdentify : Bool) (count : Int) : Int ! Eff =
+  match nextConnection l with
+  | Err _ -> count
+  | Ok ws ->
+      if nowMs () > until then (let c = closeWith ws 4004 "done" in count + 1)
+      else if afterIdentify then
+        (let a = hello ws 1000 in
+         let (ident, after) = hearOp ws 2 in
+         let c = closeWith after 4009 "Session timed out" in
+         churn l until afterIdentify (count + 1))
+      else (let c = closeWith ws 4000 "Unknown error" in churn l until afterIdentify (count + 1))
+
+fun churned (afterIdentify : Bool) : (Int, Int) ! Eff =
+  let (l, url) = gatewayListener () in
+  let events = Stm.newTVarIO [] in
+  let until = nowMs () + 6000 in
+  let server = Thread.spawn (\() -> churn l until afterIdentify 0) in
+  let result = Thread.timeout 40000 (\() -> run (testBot url events)) in
+  (Thread.await server, gaveUpWith result)
+
+-- A gateway that ends every session before READY is not hammered: there
+-- are five seconds at least between IDENTIFYs, and longer and longer waits
+-- between sessions that fail. Six seconds of it see two or three
+-- connections, not thousands.
+@test fun aFailingGatewayIsNotHammeredAfterIdentify () =
+  let (count, code) = churned True in
+  let a = assertTrue (count >= 2 and count <= 3) "connections in six seconds: ${show count}" in
+  assertEq code 4004 "then the fatal close"
+
+@test fun aFailingGatewayIsNotHammeredBeforeHello () =
+  let (count, code) = churned False in
+  let a = assertTrue (count >= 2 and count <= 3) "connections in six seconds: ${show count}" in
+  assertEq code 4004 "then the fatal close"
+
+-- A HELLO with no heartbeat interval is not one: no IDENTIFY, and a new
+-- connection.
+fun noInterval (l : Listener) : [String] ! Eff =
+  match nextConnection l with
+  | Err why -> ["first connection: ${why}"]
+  | Ok ws ->
+      (let a = say ws 10 (J.jObject []) in
+       let (next, after) = hear ws in
+       let saw = if M.isSome (J.get "close" next) then closeOf next else "op ${show (opOf next)}" in
+       match nextConnection l with
+       | Err why -> [saw, "second connection: ${why}"]
+       | Ok ws2 -> (let c = closeWith ws2 4004 "done" in [saw, "again"]))
+
+@test fun aHelloWithoutAnIntervalIsRefused () =
+  let (l, url) = gatewayListener () in
+  let events = Stm.newTVarIO [] in
+  let server = Thread.spawn (\() -> noInterval l) in
+  let result = Thread.timeout 20000 (\() -> run (testBot url events)) in
+  let script = Thread.await server in
+  let a = assertEq script ["closed 4000", "again"] "closed, not identified on" in
+  assertEq (gaveUpWith result) 4004 "then the fatal close"
+
+-- --- an interaction a command ran is not the record's ------------------------
+
+fun twoInteractions (l : Listener) (url : String) (seen : TVar [Request]) : () ! Eff =
+  match nextConnection l with
+  | Err why -> ()
+  | Ok ws ->
+      (let a = hello ws 5000 in
+       let (ident, after) = hearOp ws 2 in
+       let b = dispatchTo after 1 "READY" (readyData url) in
+       let c = dispatchTo after 2 "INTERACTION_CREATE" (interactionData "201" "tok1" "ping" []) in
+       let d =
+         dispatchTo after 3 "INTERACTION_CREATE" (interactionData "203" "tok3" "unknown" [])
+       in
+       let got = awaitSeen seen 1 in
+       let w = Time.sleep 300 in
+       closeWith after 4004 "done")
+
+@test fun aRecordsInteractionHandlerSeesOnlyWhatNoCommandRan () =
+  let api = fakeApi (\n (req : Request) -> Http.text 204 "") in
+  let (l, url) = gatewayListener () in
+  let events = Stm.newTVarIO [] in
+  let seen = api.seen in
+  let server = Thread.spawn (\() -> twoInteractions l url seen) in
+  let h =
+    { handlers | interaction = \ctx (i : Interaction) -> note events "interaction ${i.id}" }
+  in
+  let b = testBot url events |> withApi api.base |> withCommands [ping] |> withHandlers h in
+  let result = Thread.timeout 20000 (\() -> run b) in
+  let done = Thread.await server in
+  let x = shutdown api in
+  let got = awaitEvents events 1 20 in
+  assertEq got ["interaction 203"] "only the one no command ran"

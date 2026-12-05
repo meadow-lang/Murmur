@@ -164,3 +164,27 @@ fun withShardOf (s : Session) : Session = { s | shard = 2, shards = 4 }
   let a = assertEq (firstBeat 41250 0.0) 0 "at once" in
   let b = assertEq (firstBeat 41250 0.5) 20625 "half way" in
   assertTrue (firstBeat 41250 0.999 < 41250) "within one interval"
+
+-- A HELLO with no interval, or one of 0, starts no heartbeat: the bot
+-- connects again instead.
+@test fun aHelloWithoutAnInterval () =
+  let a = assertEq (actionsOf (step fresh (p 10 (J.jObject [])))) [Reconnect False 0] "none" in
+  let b =
+    assertEq
+      (actionsOf (step fresh (p 10 (J.jObject [("heartbeat_interval", J.jInt 0)]))))
+      [Reconnect False 0]
+      "0"
+  in assertEq
+       (actionsOf
+          (step
+             (sessionOf (steps fresh [hello, ready]))
+             (p 10 (J.jObject [("heartbeat_interval", J.jInt (0 - 5))]))))
+       [Reconnect True 0]
+       "below 0, with a session to resume"
+
+-- 4008, rate limited: resume, but not at once.
+@test fun rateLimitedWaits () =
+  assertEq
+    (actionsOf (steps fresh [hello, ready, Closed 4008 ""]))
+    [Reconnect True rateLimitedWait]
+    "a wait"

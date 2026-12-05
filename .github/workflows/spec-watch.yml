@@ -47,8 +47,12 @@ jobs:
           set -eu
           pinned=$(awk '$1 == "commit" { print $2 }' PINNED)
           latest=$(gh api repos/discord/discord-api-spec/commits/main --jq .sha)
-          open=$(gh issue list -R "$REPO" --state open --limit 100 --json number,title \
-            --jq ".[] | select(.title == \"$TITLE\") | .number" | head -n 1)
+          # Only an issue this workflow opened: one of the same title that
+          # anyone else opened is left alone.
+          open=$(gh issue list -R "$REPO" --state open --author "app/github-actions" --limit 100 \
+            --json number,title,author \
+            --jq ".[] | select(.title == \"$TITLE\" and .author.login == \"app/github-actions\") | .number" \
+            | head -n 1)
           echo "pinned $pinned, latest $latest, open issue ${open:-none}"
           if [ "$pinned" = "$latest" ]; then
             if [ -n "$open" ]; then

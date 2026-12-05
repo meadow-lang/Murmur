@@ -50,11 +50,12 @@ functions add to it, and `run` connects it.
 | | |
 |---|---|
 | `withIntents [Intent.Guilds, …]` | which events Discord sends. `GuildMembers`, `GuildPresences` and `MessageContent` are privileged: switch them on in the Developer Portal too |
-| `on handler` | one function, `Context -> Event -> () ! Eff`, for every event |
-| `withHandlers { handlers \| message = …, ready = … }` | a record of handlers, one per kind: `ready`, `message`, `interaction` (those no command took), `other` |
+| `on handler` | one function, `Context -> Event -> () ! Eff`, for every event -- interactions a command ran among them |
+| `withHandlers { handlers \| message = …, ready = … }` | a record of handlers, one per kind: `ready`, `message`, `interaction` (only those no command ran), `other` |
 | `withCommands [ping, echo]` | slash commands, dispatched to by name |
 | `registerGlobally`, `registerIn guild` | register the commands when READY: globally, or in one guild, where they show at once |
 | `withShard id count` | one shard of several |
+| `withConcurrency n` | at most `n` events' handlers at once (16 unless set) |
 | `withApi`, `withGateway`, `withTiming` | another API base or gateway (a proxy, a test), and the loop's timing |
 
 An `Event` is `Ready`, `Resumed`, `MessageCreate`, `MessageUpdate`,
@@ -63,11 +64,12 @@ An `Event` is `Ready`, `Resumed`, `MessageCreate`, `MessageUpdate`,
 including any Discord adds later. Each model keeps the JSON it was read from
 as `raw`, for the fields it does not name.
 
-Each event's handlers run on a thread of their own, so a slow one holds up
-nothing -- not the heartbeat, not the next event -- and two may run at once.
-A handler is given a `Context`: `stop ctx` ends the bot (`run` answers
-`Ok ()`), `setPresence ctx "idle" "chess"` and `sendGateway ctx op data`
-talk to the gateway.
+Each event's handlers run on a thread of their own, at most
+`withConcurrency` at once, so a slow one holds up nothing -- not the
+heartbeat, not the next event -- and two may run at once. A handler is given
+a `Context`: `stop ctx` ends the bot (`run` answers `Ok ()`), and
+`setPresence ctx "idle" "chess"` and `sendGateway ctx op data` talk to the
+gateway, kept under 100 sends a minute of the 120 Discord allows.
 
 ## Commands
 
@@ -102,33 +104,55 @@ what a bot sends ping no one unless it says `pinging`: a bot that echoes its
 users should not be made to ping @everyone. Anything not covered goes through
 `call ctx.rest method path body`, which answers the JSON.
 
-Every request carries `Authorization: Bot …` and a User-Agent of the form
-Discord asks for, and keeps to the rate limits: each route's bucket as the
-`X-RateLimit-*` headers describe it, split by channel, guild or webhook; the
-global limit of fifty a second; and a 429, waited out for its `retry_after`
-and sent again, up to three times. The limits are shared by every handler.
+Every request carries a User-Agent of the form Discord asks for, and
+`Authorization: Bot …` -- except an interaction's callback and a webhook's
+with its token, which that token authorises. Each keeps to the rate limits:
+each route's bucket as the `X-RateLimit-*` headers describe it, split by
+channel, guild, webhook or interaction; the global limit of fifty a second,
+which interaction callbacks are left out of, so that an interaction can
+always be answered in time; and a 429, waited out for its `retry_after` and
+sent again, up to three times. No wait is longer than a minute, whatever a
+response says, and a request whose waits would take longer than its
+`patience` (a minute) answers `RateLimited` at once. The limits are shared by
+every handler.
+
+An id that is not a snowflake, a token with anything but letters, digits,
+`.`, `_` and `-` in it, or a header with a line break is `Refused`, and
+nothing is sent: none of them can make a request into another. An
+`X-Audit-Log-Reason` is percent-encoded, as Discord asks.
 
 An `Error` is `Http status code message` (Discord's own code: 10003 is
 Unknown Channel, 50013 Missing Permissions), `Unauthorized`, `RateLimited ms`,
-`Transport`, `Malformed`, or `Gateway code why`.
+`Transport`, `Malformed`, `Refused`, or `Gateway code why`.
 
 ## The gateway
 
-`run` asks `GET /gateway/bot` where to connect, and then:
+`run` asks `GET /gateway/bot` where to connect -- a gateway it is told of
+has to be `wss://` on discord.gg, as does a session's resume URL; one named
+with `withGateway` may be anything -- and then:
 
 - after HELLO, heartbeats on a thread of its own, the first after a random
   part of the interval; a beat whose predecessor was never acknowledged
-  means the connection is a zombie, and it is replaced;
+  means the connection is a zombie, and it is replaced. A HELLO without an
+  interval above 0 is not one, and the connection is replaced too;
 - sends IDENTIFY, with the intents and the shard, or RESUME, with the
   session and the last sequence number, on the session's
   `resume_gateway_url`;
 - on RECONNECT, or a close that allows it, connects again and resumes; on
   INVALID_SESSION, resumes or waits one to five seconds and identifies
-  afresh; on 4007 and 4009, identifies afresh;
+  afresh; on 4007 and 4009, identifies afresh; on 4008, waits ten seconds;
 - on 4004 (a bad token), 4010 to 4014 (shards, the API version, intents),
   stops, with `Gateway code why`.
 
-`Murmur.Gateway` is all of this as a pure state machine, `step session
+It does not hammer a gateway that turns it away. Every reconnect has a
+random part, and sessions that end before READY or RESUMED, one after
+another, are followed by longer and longer waits, from a second to a
+minute. There are at least five seconds between two IDENTIFYs. And since
+Discord resets the token of a bot that starts its thousand sessions a day,
+a run stops, with `Gateway 0 …`, rather than identify when the API says five
+or fewer are left.
+
+`Murmur.Gateway` is the protocol as a pure state machine, `step session
 input`, which the tests drive directly.
 
 ## The token
@@ -136,9 +160,12 @@ input`, which the tests drive directly.
 A token is a `Token`, which shows as `Token(…)` when displayed or debugged,
 and is kept XORed with a constant so that not even `show` prints its text.
 It leaves only in the `Authorization` header and the IDENTIFY and RESUME it
-has to be in. Every error passes through `redact`, which blanks it, and the
-tokens of interaction and webhook paths, before it is said. The tests check
-the display, the errors, and every line a run logs.
+has to be in. Text that may hold it -- an error's message, a response's
+body, a WebSocket error -- passes through `redact`, which blanks the token
+and the tokens in interaction and webhook paths, before it goes into an
+error or the log; and it is redacted whole before it is cut short, so not
+even part of a token is left. The tests check the display, `show`, the
+errors, and every line a run logs.
 
 ## Keeping up with Discord
 
@@ -159,7 +186,9 @@ events are not in it.
 - **Voice**, **zlib** or **ETF** on the gateway (it asks for plain JSON),
   and the gateway's `zstd`; **sharding** beyond one shard per `run` (several
   runs on threads, each `withShard i n`, work, with no IDENTIFY queue between
-  them).
+  them: each keeps its own five seconds).
+- Counting the requests Cloudflare counts as invalid (10,000 in ten minutes
+  bans an IP).
 - Buttons, menus and modals: their interactions arrive (`kind` is
   `Component` or `Modal`) and `deferUpdate` answers them, but there are no
   builders for components.

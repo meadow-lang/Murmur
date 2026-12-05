@@ -188,11 +188,15 @@ use Action.*
 fun got (s : Session) (p : Payload) : (Session, [Action]) =
   if p.op == helloOp then
     (let interval = int "heartbeat_interval" p.d in
-     let hello = { s | interval, acked = True } in
-     (
-       hello,
-       [StartHeartbeat interval, Send (if canResume hello then resume hello else identify hello)]
-     ))
+     -- A HELLO with no interval, or none above 0, is not one: heartbeats
+     -- every 0 ms would be a loop. Connect again, to try another.
+     if interval <= 0 then (s, [Reconnect (canResume s) 0])
+     else
+       (let hello = { s | interval, acked = True } in
+        (
+          hello,
+          [StartHeartbeat interval, Send (if canResume hello then resume hello else identify hello)]
+        )))
   else if p.op == heartbeatAckOp then ({ s | acked = True }, [])
   else if p.op == heartbeatOp then (s, [Send (heartbeat s)])
   else if p.op == reconnectOp then (s, [Reconnect True 0])
@@ -234,7 +238,11 @@ fun closed (s : Session) (code : Int) (why : String) : (Session, [Action]) =
   match closeMeaning code with
   | CloseMeaning.Fatal -> (s, [Stop code (closeReason code)])
   | CloseMeaning.Fresh -> (forget s, [Reconnect False 0])
-  | CloseMeaning.Resumable -> (s, [Reconnect True 0])
+  | CloseMeaning.Resumable -> (s, [Reconnect True (if code == 4008 then rateLimitedWait else 0)])
+
+-- How long to wait before connecting again after 4008, "rate limited":
+-- sending was too quick, and an immediate reconnect would be quicker still.
+@pub def rateLimitedWait : Int = 10000
 
 -- The URL to connect to: the session's resume URL, when resuming and there
 -- is one, or `gateway`; with the version and encoding asked for.
@@ -244,3 +252,7 @@ fun closed (s : Session) (code : Int) (why : String) : (Session, [Action]) =
 
 -- The first heartbeat's delay: `jitter` (from 0 up to 1) of an interval.
 @pub fun firstBeat (interval : Int) (jitter : Float) : Int = floor (toFloat interval * jitter)
+
+-- The session without its resume URL: one that may not be connected to is
+-- not, and the gateway's own is used instead.
+@pub fun forgetResumeUrl (s : Session) : Session = { s | resumeUrl = "" }
