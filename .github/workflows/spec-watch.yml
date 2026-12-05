@@ -1,0 +1,70 @@
+# Whether Discord's API spec has moved past the commit Murmur was last
+# checked against (spec/PINNED). Weekly, and on demand.
+#
+# When it has, tools/spec_diff.py says what changed -- first in the
+# operations and schemas spec/USED lists, then everything else -- and that
+# is the body of one open issue, made the first time and updated after. When
+# the pin has caught up, the issue is closed.
+#
+# The token may write issues and do nothing else: the files it needs come
+# from raw.githubusercontent.com, so there is no checkout.
+
+name: spec-watch
+
+on:
+  schedule:
+    - cron: "23 7 * * 1"
+  workflow_dispatch:
+
+permissions:
+  issues: write
+
+concurrency:
+  group: spec-watch
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    name: watch
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      REF: ${{ github.sha }}
+      TITLE: Discord's API spec has moved past spec/PINNED
+    steps:
+      - name: Fetch the pin, the list of what is used, and the script
+        run: |
+          set -eu
+          base="https://raw.githubusercontent.com/$REPO/$REF"
+          curl -fsSL "$base/spec/PINNED" -o PINNED
+          curl -fsSL "$base/spec/USED" -o USED
+          curl -fsSL "$base/tools/spec_diff.py" -o spec_diff.py
+
+      - name: Compare, and open, update or close the issue
+        run: |
+          set -eu
+          pinned=$(awk '$1 == "commit" { print $2 }' PINNED)
+          latest=$(gh api repos/discord/discord-api-spec/commits/main --jq .sha)
+          # Only an issue this workflow opened: one of the same title that
+          # anyone else opened is left alone. gh's --author wants the bot's
+          # login, "github-actions[bot]"; the JSON it gives back calls the
+          # same author "app/github-actions".
+          open=$(gh issue list -R "$REPO" --state open --author "github-actions[bot]" --limit 100 \
+            --json number,title,author \
+            --jq ".[] | select(.title == \"$TITLE\" and .author.login == \"app/github-actions\") | .number" \
+            | head -n 1)
+          echo "pinned $pinned, latest $latest, open issue ${open:-none}"
+          if [ "$pinned" = "$latest" ]; then
+            if [ -n "$open" ]; then
+              gh issue close "$open" -R "$REPO" --comment "spec/PINNED is at the latest commit, $latest."
+            fi
+            exit 0
+          fi
+          python3 -I spec_diff.py "$pinned" "$latest" USED > body.md
+          if [ -n "$open" ]; then
+            gh issue edit "$open" -R "$REPO" --body-file body.md
+          else
+            gh issue create -R "$REPO" --title "$TITLE" --body-file body.md
+          fi

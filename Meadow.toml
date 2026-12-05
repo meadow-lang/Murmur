@@ -1,0 +1,6 @@
+[package]
+name = "Murmur"
+version = "0.1.0"
+
+[dependencies]
+WebSocket = { git = "https://github.com/meadow-lang/WebSocket", branch = "master" }

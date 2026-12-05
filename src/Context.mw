@@ -1,0 +1,55 @@
+-- What a handler is given with each event: the REST client, the bot's
+-- application, and a way to talk back to the gateway the event came on.
+
+use Std.Json as J
+use Std.Json (Json)
+use Std.Stm as Stm
+use Std.Stm (TVar)
+use Std.Collections.Vector as V
+use Murmur.Rest (Rest)
+use Murmur.Model (Id)
+
+@pub record Context = {
+  -- The client every request goes through, sharing its rate limits with
+  -- every other handler's.
+  rest : Rest,
+  -- The bot's application, as READY said; "" before READY.
+  applicationId : Id,
+  -- Gateway payloads waiting to be sent, and whether the bot is to stop:
+  -- the gateway's loop reads both between messages.
+  outbox : TVar [String],
+  stopping : TVar Bool
+}
+
+-- The context of a bot that has no gateway: for calling the API alone, or
+-- in a test.
+@pub fun detached (r : Rest) (applicationId : Id) : Context ! { Thread | e } =
+  Context { rest = r, applicationId, outbox = Stm.newTVarIO [], stopping = Stm.newTVarIO False }
+
+-- Ask the bot to stop: the gateway closes with 1000 and `run` returns.
+@pub fun stop (ctx : Context) : () ! { Thread | e } =
+  Stm.atomically (\() -> Stm.writeTVar ctx.stopping True)
+
+-- Whether the bot has been asked to stop.
+@pub fun stopped (ctx : Context) : Bool ! { Thread | e } = Stm.readTVarIO ctx.stopping
+
+-- Send a payload on the gateway, `op` and `d`: it goes between messages,
+-- within a quarter of a second.
+@pub fun sendGateway (ctx : Context) (op : Int) (d : Json) : () ! { Thread | e } =
+  let text = J.render (J.jObject [("op", J.jInt op), ("d", d)]) in
+  Stm.atomically (\() -> Stm.modifyTVar ctx.outbox (\q -> V.pushBack q text))
+
+-- Set the bot's presence: `status` is "online", "idle", "dnd" or
+-- "invisible", and `playing` what it is shown playing ("" for nothing).
+@pub fun setPresence (ctx : Context) (status : String) (playing : String) : () ! { Thread | e } =
+  let activities =
+    if playing == "" then [] else [J.jObject [("name", J.jString playing), ("type", J.jInt 0)]]
+  in sendGateway
+       ctx
+       3
+       (J.jObject [
+          ("since", J.jNull ()),
+          ("activities", J.jArray activities),
+          ("status", J.jString status),
+          ("afk", J.jBool False)
+        ])

@@ -1,0 +1,85 @@
+-- What the gateway tells a bot, as one type.
+--
+-- The events a bot most often wants are constructors of their own, read
+-- into models; every other dispatch is `Other`, by its name, with its JSON,
+-- so nothing Discord sends is out of reach -- including what it adds after
+-- this was written.
+
+use Std.Json as J
+use Std.Json (Json)
+use Std.Collections.Vector as V
+use Murmur.Decode (str, optStr, obj, list, bool)
+use Murmur.Model (Id, User, Message, Guild, Interaction, userOf, messageOf, guildOf, interactionOf)
+
+-- The gateway's READY: who the bot is, the session, and the guilds it is in
+-- (unavailable at first; each arrives as a `GuildCreate`).
+@derive(Debug, PartialEq)
+@pub record ReadyInfo = {
+  user : User,
+  applicationId : Id,
+  sessionId : String,
+  guilds : [Id],
+  -- `[shard, count]`, where the bot asked for shards.
+  shard : [Int],
+  raw : Json
+}
+
+@derive(Debug, PartialEq)
+@pub data Event
+  = Ready ReadyInfo
+  -- A connection resumed: the events missed while it was away have been
+  -- sent again.
+  | Resumed
+  | MessageCreate Message
+  -- An edit. Discord sends only what changed, so fields it left out are
+  -- empty here: `raw` says which it sent.
+  | MessageUpdate Message
+  -- A message deleted: its id, its channel, and its guild.
+  | MessageDelete Id Id (Maybe Id)
+  | GuildCreate Guild
+  | GuildUpdate Guild
+  -- A guild left, or gone unavailable.
+  | GuildDelete Id
+  | InteractionCreate Interaction
+  -- Any other dispatch: its name, such as "TYPING_START", and its data.
+  | Other String Json
+
+use Event.*
+
+-- The event a dispatch of name `t` and data `d` is.
+@pub fun eventOf (t : String) (d : Json) : Event =
+  match t with
+  | "READY" -> Ready (readyOf d)
+  | "RESUMED" -> Resumed
+  | "MESSAGE_CREATE" -> MessageCreate (messageOf d)
+  | "MESSAGE_UPDATE" -> MessageUpdate (messageOf d)
+  | "MESSAGE_DELETE" -> MessageDelete (str "id" d) (str "channel_id" d) (optStr "guild_id" d)
+  | "GUILD_CREATE" -> GuildCreate (guildOf d)
+  | "GUILD_UPDATE" -> GuildUpdate (guildOf d)
+  | "GUILD_DELETE" -> GuildDelete (str "id" d)
+  | "INTERACTION_CREATE" -> InteractionCreate (interactionOf d)
+  | _ -> Other t d
+
+@pub fun readyOf (d : Json) : ReadyInfo =
+  ReadyInfo {
+    user = userOf (obj "user" d),
+    applicationId = str "id" (obj "application" d),
+    sessionId = str "session_id" d,
+    guilds = V.map (\g -> str "id" g) (list "guilds" d),
+    shard = V.concatMap (\x -> match J.asInt x with | Just n -> [n] | None -> []) (list "shard" d),
+    raw = d
+  }
+
+-- The dispatch's name an event came as.
+@pub fun eventName (e : Event) : String =
+  match e with
+  | Ready _ -> "READY"
+  | Resumed -> "RESUMED"
+  | MessageCreate _ -> "MESSAGE_CREATE"
+  | MessageUpdate _ -> "MESSAGE_UPDATE"
+  | MessageDelete _ _ _ -> "MESSAGE_DELETE"
+  | GuildCreate _ -> "GUILD_CREATE"
+  | GuildUpdate _ -> "GUILD_UPDATE"
+  | GuildDelete _ -> "GUILD_DELETE"
+  | InteractionCreate _ -> "INTERACTION_CREATE"
+  | Other t _ -> t

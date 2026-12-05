@@ -1,0 +1,194 @@
+-- The gateway's state machine, step by step.
+
+use Std.Test (assertEq, assertTrue)
+use Std.Json as J
+use Std.Json (Json)
+use Std.Maybe as M
+use Std.Collections.Vector as V
+use Murmur.Secret (token)
+use Murmur.Gateway
+use Murmur.Gateway.Input.*
+use Murmur.Gateway.Action.*
+use Murmur.Tests.Fake (secret)
+
+def fresh : Session = session (token secret) 513 0 1
+
+fun p (op : Int) (d : Json) : Input = Got (Payload { op, d, s = None, t = "" })
+
+fun dispatch (s : Int) (t : String) (d : Json) : Input = Got (Payload { op = 0, d, s = Just s, t })
+
+def hello : Input = p 10 (J.jObject [("heartbeat_interval", J.jInt 41250)])
+
+def ready : Input =
+  dispatch
+    1
+    "READY"
+    (J.jObject [
+       ("session_id", J.jString "abc"),
+       ("resume_gateway_url", J.jString "wss://resume.example")
+     ])
+
+fun steps (s : Session) (inputs : [Input]) : (Session, [Action]) =
+  V.foldl (\acc i -> match acc with | (st, _) -> step st i) (s, []) inputs
+
+fun sessionOf (r : (Session, [Action])) : Session = match r with | (s, _) -> s
+
+fun actionsOf (r : (Session, [Action])) : [Action] = match r with | (_, a) -> a
+
+-- The op of each payload an action list sends.
+fun sent (actions : [Action]) : [Int] =
+  V.concatMap
+    (\a ->
+      match a with
+      | Send text ->
+          (match parsePayload text with
+           | Just (pl : Payload) -> [pl.op]
+           | None -> [])
+      | Identify text ->
+          (match parsePayload text with
+           | Just (pl : Payload) -> [pl.op]
+           | None -> [])
+      | _ -> [])
+    actions
+
+@test fun helloStartsTheHeartbeatAndIdentifies () =
+  let r = step fresh hello in
+  let a = assertEq (sessionOf r).interval 41250 "the interval" in
+  let b = assertTrue (V.any (\x -> x == StartHeartbeat 41250) (actionsOf r)) "the heartbeat" in
+  assertEq (sent (actionsOf r)) [2] "IDENTIFY"
+
+@test fun theIdentify () =
+  match parsePayload (identify (withShardOf fresh)) with
+  | None -> assertTrue False "a payload"
+  | Just (pl : Payload) ->
+      (let a = assertEq pl.op 2 "op 2" in
+       let b =
+         assertEq (J.get "token" pl.d) (Just (J.jString secret)) "the token, to the gateway alone"
+       in
+       let c = assertEq (J.get "intents" pl.d) (Just (J.jInt 513)) "the intents" in
+       assertEq (J.get "shard" pl.d) (Just (J.jArray [J.jInt 2, J.jInt 4])) "the shard")
+
+fun withShardOf (s : Session) : Session = { s | shard = 2, shards = 4 }
+
+@test fun aDispatchMovesTheSequenceOn () =
+  let r = steps fresh [hello, ready, dispatch 2 "MESSAGE_CREATE" (J.jObject [])] in
+  let s = sessionOf r in
+  let a = assertEq s.seq (Just 2) "the sequence" in
+  let b = assertEq s.sessionId "abc" "READY's session" in
+  let c = assertEq s.resumeUrl "wss://resume.example" "and where to resume" in
+  assertEq (actionsOf r) [Emit "MESSAGE_CREATE" (J.jObject [])] "handed on"
+
+@test fun aBeatSendsAHeartbeatWithTheSequence () =
+  let r = steps fresh [hello, ready, Beat] in
+  let a =
+    assertEq
+      (actionsOf r)
+      [Send (J.render (J.jObject [("op", J.jInt 1), ("d", J.jInt 1)]))]
+      "op 1, d 1"
+  in assertEq (sessionOf r).acked False "awaiting its ACK"
+
+@test fun anAckedHeartbeatLetsTheNextGo () =
+  let r = steps fresh [hello, Beat, p 11 (J.jNull ()), Beat] in
+  assertEq (sent (actionsOf r)) [1] "another heartbeat"
+
+-- A beat when the last heartbeat went unanswered: the connection is a
+-- zombie, and is replaced, to resume.
+@test fun anUnackedHeartbeatIsAZombie () =
+  let r = steps fresh [hello, ready, Beat, Beat] in
+  assertEq (actionsOf r) [Reconnect True 0] "reconnect, resuming"
+
+@test fun theGatewayAsksForAHeartbeat () =
+  let r = steps fresh [hello, ready, p 1 (J.jNull ())] in
+  assertEq (sent (actionsOf r)) [1] "at once"
+
+@test fun reconnectResumes () =
+  let r = steps fresh [hello, ready, p 7 (J.jNull ())] in
+  let a = assertEq (actionsOf r) [Reconnect True 0] "op 7" in
+  let again = step (sessionOf r) hello in
+  assertEq (sent (actionsOf again)) [6] "then RESUME, after the next HELLO"
+
+@test fun theResume () =
+  let s = sessionOf (steps fresh [hello, ready, dispatch 5 "TYPING_START" (J.jObject [])]) in
+  match parsePayload (resume s) with
+  | None -> assertTrue False "a payload"
+  | Just (pl : Payload) ->
+      (let a = assertEq pl.op 6 "op 6" in
+       let b = assertEq (J.get "session_id" pl.d) (Just (J.jString "abc")) "the session" in
+       assertEq (J.get "seq" pl.d) (Just (J.jInt 5)) "the sequence")
+
+@test fun anInvalidSession () =
+  let resumable = steps fresh [hello, ready, p 9 (J.jBool True)] in
+  let a = assertEq (actionsOf resumable) [Reconnect True 0] "resumable: resume" in
+  let gone = steps fresh [hello, ready, p 9 (J.jBool False)] in
+  let b =
+    assertEq
+      (actionsOf gone)
+      [Reconnect False invalidSessionWait]
+      "not: a new session, after a wait"
+  in
+  let c = assertEq (canResume (sessionOf gone)) False "forgotten" in
+  assertEq (sent (actionsOf (step (sessionOf gone) hello))) [2] "IDENTIFY again"
+
+@test fun closeCodes () =
+  let after = \code -> actionsOf (steps fresh [hello, ready, Closed code ""]) in
+  let a = assertEq (after 4000) [Reconnect True 0] "4000: resume" in
+  let b = assertEq (after 1006) [Reconnect True 0] "1006: resume" in
+  let c = assertEq (after 4007) [Reconnect False 0] "4007: a new session" in
+  let d = assertEq (after 4009) [Reconnect False 0] "4009: a new session" in
+  let e = assertEq (after 4004) [Stop 4004 (closeReason 4004)] "4004: stop" in
+  let f =
+    assertEq
+      (V.map closeMeaning [4010, 4011, 4012, 4013, 4014])
+      (V.map (\x -> CloseMeaning.Fatal) [1, 2, 3, 4, 5])
+      "the other fatal ones"
+  in assertEq
+       (V.map closeMeaning [4001, 4002, 4003, 4005, 4008])
+       (V.map (\x -> CloseMeaning.Resumable) [1, 2, 3, 4, 5])
+       "and some that are not"
+
+@test fun whereToConnect () =
+  let s = sessionOf (steps fresh [hello, ready]) in
+  let a =
+    assertEq
+      (connectUrl s "wss://gateway.discord.gg" False)
+      "wss://gateway.discord.gg/?v=10&encoding=json"
+      "the gateway"
+  in
+  let b =
+    assertEq
+      (connectUrl s "wss://gateway.discord.gg" True)
+      "wss://resume.example/?v=10&encoding=json"
+      "to resume"
+  in assertEq
+       (connectUrl fresh "wss://g/" True)
+       "wss://g/?v=10&encoding=json"
+       "nowhere to resume yet"
+
+@test fun theFirstBeatIsJittered () =
+  let a = assertEq (firstBeat 41250 0.0) 0 "at once" in
+  let b = assertEq (firstBeat 41250 0.5) 20625 "half way" in
+  assertTrue (firstBeat 41250 0.999 < 41250) "within one interval"
+
+-- A HELLO with no interval, or one of 0, starts no heartbeat: the bot
+-- connects again instead.
+@test fun aHelloWithoutAnInterval () =
+  let a = assertEq (actionsOf (step fresh (p 10 (J.jObject [])))) [Reconnect False 0] "none" in
+  let b =
+    assertEq
+      (actionsOf (step fresh (p 10 (J.jObject [("heartbeat_interval", J.jInt 0)]))))
+      [Reconnect False 0]
+      "0"
+  in assertEq
+       (actionsOf
+          (step
+             (sessionOf (steps fresh [hello, ready]))
+             (p 10 (J.jObject [("heartbeat_interval", J.jInt (0 - 5))]))))
+       [Reconnect True 0]
+       "below 0, with a session to resume"
+
+-- 4008, rate limited: resume, but not at once.
+@test fun rateLimitedWaits () =
+  assertEq
+    (actionsOf (steps fresh [hello, ready, Closed 4008 ""]))
+    [Reconnect True rateLimitedWait]
+    "a wait"

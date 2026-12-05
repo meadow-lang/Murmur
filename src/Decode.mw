@@ -1,0 +1,63 @@
+-- Reading Discord's JSON, forgivingly.
+--
+-- Discord adds fields to its objects all the time and leaves out those that
+-- do not apply, so a reader here takes what it knows and a default for what
+-- is missing, and never fails on something new. Every model also keeps the
+-- object it was read from, `raw`, for whatever it does not name.
+
+use Std.Json as J
+use Std.Json (Json)
+use Std.Maybe as M
+use Std.Collections.Vector as V
+
+-- The value at `key`, `None` where it is missing or `null`.
+@pub fun field (key : String) (v : Json) : Maybe Json =
+  match J.get key v with
+  | Just x -> if J.isNull x then None else Just x
+  | None -> None
+
+-- The string at `key`, or "".
+@pub fun str (key : String) (v : Json) : String = M.unwrapOr "" (M.andThen J.asString (field key v))
+
+-- The string at `key`, `None` where it is missing or `null`.
+@pub fun optStr (key : String) (v : Json) : Maybe String = M.andThen J.asString (field key v)
+
+-- The integer at `key`, or 0.
+@pub fun int (key : String) (v : Json) : Int = M.unwrapOr 0 (M.andThen J.asInt (field key v))
+
+-- The number at `key` in milliseconds, it being in seconds, or 0: what
+-- `retry_after` is. Clamped to a minute before it is multiplied, so that a
+-- number of any size -- 1e300, a negative one, not a number -- is a wait of
+-- 0 to 60000.
+@pub fun millis (key : String) (v : Json) : Int =
+  match M.andThen J.asFloat (field key v) with
+  | Just x -> if x >= 60.0 then 60000 else if x > 0.0 then floor (x * 1000.0 + 0.999) else 0
+  | None -> 0
+
+-- The boolean at `key`, or `False`.
+@pub fun bool (key : String) (v : Json) : Bool = M.unwrapOr False (M.andThen J.asBool (field key v))
+
+-- The array at `key`, or none.
+@pub fun list (key : String) (v : Json) : [Json] = M.unwrapOr [] (M.andThen J.asArray (field key v))
+
+-- The object at `key`, or an empty one.
+@pub fun obj (key : String) (v : Json) : Json = M.unwrapOr (J.jObject []) (field key v)
+
+-- The strings of the array at `key`.
+@pub fun strs (key : String) (v : Json) : [String] =
+  V.concatMap (\x -> match J.asString x with | Just s -> [s] | None -> []) (list key v)
+
+-- --- writing -----------------------------------------------------------------
+
+-- An object of the fields that are there: `None` leaves its field out.
+@pub fun object (fields : [(String, Maybe Json)]) : Json =
+  J.jObject (V.concatMap (\f -> match f with | (k, Just x) -> [(k, x)] | (_, None) -> []) fields)
+
+-- A string field, left out where it is empty.
+@pub fun nonEmpty (s : String) : Maybe Json = if s == "" then None else Just (J.jString s)
+
+@pub fun string (s : String) : Maybe Json = Just (J.jString s)
+
+@pub fun integer (n : Int) : Maybe Json = Just (J.jInt n)
+
+@pub fun boolean (b : Bool) : Maybe Json = Just (J.jBool b)

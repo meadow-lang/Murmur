@@ -1,0 +1,129 @@
+-- A fake Discord on 127.0.0.1: an HTTP API that keeps every request it is
+-- sent and answers by a function, and a gateway that runs a script.
+
+use Std.Net as Net
+use Std.Net (Net, Listener)
+use Std.Http as Http
+use Std.Http (Request, Response)
+use Std.Stm as Stm
+use Std.Stm (TVar)
+use Std.Thread as Thread
+use Std.Time as Time
+use Std.Json as J
+use Std.Json (Json)
+use Std.Collections.Vector as V
+use Std.Maybe as M
+use WebSocket as Ws
+use WebSocket (Socket)
+use WebSocket.Message.*
+
+-- The token the tests use: what must never be seen.
+@pub(pkg) def secret : String = "test-token-for-murmur-not-a-real-one-0123456789"
+
+-- A fake API: where it is, what it has been sent, and its listener.
+@pub(pkg) record Api = {
+  base : String,
+  seen : TVar [Request],
+  listener : Listener
+}
+
+-- A fake API answering each request by `answer`, given how many came
+-- before it.
+@pub(pkg) fun fakeApi (answer : Int -> Request -> Response ! Eff) : Api ! Eff =
+  match Net.listen "127.0.0.1" 0 with
+  | Err why -> fakeApi answer
+  | Ok l ->
+      (let port = match Net.port l with | Ok p -> p | Err _ -> 0 in
+       let seen = Stm.newTVarIO [] in
+       let handler =
+         \(req : Request) ->
+           let n = Stm.atomically (\() -> keep seen req) in
+           answer n req
+       in
+       let t = Thread.spawn (\() -> Http.serveOn l handler) in
+       Api { base = "http://127.0.0.1:${show port}", seen, listener = l })
+
+fun keep (seen : TVar [Request]) (req : Request) : Int ! { Stm | e } =
+  let before = Stm.readTVar seen in
+  let w = Stm.writeTVar seen (V.pushBack before req) in
+  V.len before
+
+@pub(pkg) fun requests (api : Api) : [Request] ! Eff = Stm.readTVarIO api.seen
+
+@pub(pkg) fun shutdown (api : Api) : () ! Eff = Net.closeListener api.listener
+
+-- What a fake API has been sent, once it is at least `n` requests or two
+-- seconds have passed. It takes the API's `seen`, not the API: a thread
+-- handed the API's listener would own it, and close it when it ended.
+@pub(pkg) fun awaitSeen (seen : TVar [Request]) (n : Int) : [Request] ! Eff = awaitFrom seen n 40
+
+fun awaitFrom (seen : TVar [Request]) (n : Int) (tries : Int) : [Request] ! Eff =
+  let got = Stm.readTVarIO seen in
+  if V.len got >= n or tries <= 0 then got
+  else (let s = Time.sleep 50 in awaitFrom seen n (tries - 1))
+
+@pub(pkg) fun json (status : Int) (body : String) : Response = Http.json status body
+
+-- A request's body, parsed.
+@pub(pkg) fun bodyOf (req : Request) : Json =
+  match J.parse (Http.requestText req) with
+  | Ok j -> j
+  | Err _ -> J.jNull ()
+
+-- --- the gateway -------------------------------------------------------------
+
+-- A gateway listening on a free port: the listener and its URL.
+@pub(pkg) fun gatewayListener () : (Listener, String) ! Eff =
+  match Net.listen "127.0.0.1" 0 with
+  | Err why -> gatewayListener ()
+  | Ok l -> (l, "ws://127.0.0.1:${show (match Net.port l with | Ok p -> p | Err _ -> 0)}")
+
+-- The next connection, its handshake answered.
+@pub(pkg) fun nextConnection (l : Listener) : Result String Socket ! Eff =
+  match Ws.acceptOn l Ws.defaults with
+  | Ok ws -> Ok ws
+  | Err e -> Err (Ws.errorMessage e)
+
+-- A payload to the bot.
+@pub(pkg) fun say (ws : Socket) (op : Int) (d : Json) : () ! Eff =
+  let r = Ws.sendText ws (J.render (J.jObject [("op", J.jInt op), ("d", d)])) in
+  ()
+
+-- A dispatch to the bot.
+@pub(pkg) fun dispatchTo (ws : Socket) (s : Int) (t : String) (d : Json) : () ! Eff =
+  let r =
+    Ws.sendText
+      ws
+      (J.render (J.jObject [("op", J.jInt 0), ("s", J.jInt s), ("t", J.jString t), ("d", d)]))
+  in ()
+
+-- What the bot sends next, within three seconds: a payload's JSON, or the
+-- close it ended with as `{"close": code}`.
+@pub(pkg) fun hear (ws : Socket) : (Json, Socket) ! Eff =
+  match Ws.receiveWithin 3000 ws with
+  | Ok (Just (Text t), after) ->
+      (match J.parse t with
+       | Ok j -> (j, after)
+       | Err _ -> (J.jString t, after))
+  | Ok (Just (Close code _), after) -> (J.jObject [("close", J.jInt code)], after)
+  | Ok (Just _, after) -> hear after
+  | Ok (None, after) -> (J.jObject [("silence", J.jBool True)], after)
+  | Err e -> (J.jObject [("close", J.jInt (Ws.closeCode e))], ws)
+
+-- What the bot sends next of opcode `op`, skipping heartbeats it sends
+-- meanwhile (each acknowledged), or the close or silence that came first.
+@pub(pkg) fun hearOp (ws : Socket) (op : Int) : (Json, Socket) ! Eff =
+  match hear ws with
+  | (j, after) ->
+      (let got = M.andThen J.asInt (J.get "op" j) in
+       if got == Just op then (j, after)
+       else if got == Just 1 then (let a = say after 11 (J.jNull ()) in hearOp after op)
+       else if M.isSome got then hearOp after op
+       else (j, after))
+
+-- The data of a payload.
+@pub(pkg) fun dataOf (j : Json) : Json = M.unwrapOr (J.jNull ()) (J.get "d" j)
+
+-- Close the connection to the bot with `code`.
+@pub(pkg) fun closeWith (ws : Socket) (code : Int) (why : String) : () ! Eff =
+  let c = Ws.close ws code why in ()

@@ -1,0 +1,13 @@
+-- The package's tests. None talks to Discord: the REST tests run against a
+-- fake API on 127.0.0.1 (`Std.Http`), and the gateway's against a fake
+-- gateway there (`WebSocket`'s server), which plays a script of HELLO,
+-- READY, dispatches, RECONNECT and INVALID_SESSION and checks what the bot
+-- sends back.
+
+mod Fake
+mod Secrets
+mod Limits
+mod Machine
+mod Models
+mod Requests
+mod Gateways

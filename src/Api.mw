@@ -1,0 +1,224 @@
+-- The endpoints: messages, channels, guilds, application commands, and the
+-- answers to interactions. Each is a function of the `Context` a handler is
+-- given and what the endpoint needs, answering a model or an `Error`. To
+-- call them with no gateway running, make a context with
+-- `Murmur.Context.detached`.
+
+use Std.Json as J
+use Std.Json (Json)
+use Std.Collections.Vector as V
+use Std.String as S
+use Std.Net (Net)
+use Std.Time (Time)
+use Murmur.Rest (Rest, Error, call)
+use Murmur.Context (Context)
+use Murmur.Rest.Error (Malformed, Refused)
+use Murmur.Decode (str, int, obj)
+use Murmur.Model (
+  Id, Message, Channel, Guild, Content, Interaction, messageOf, channelOf, guildOf, contentJson,
+  replyingTo
+)
+use Murmur.Secret (reveal)
+
+fun mapOk (f : Json -> a) (r : Result Error Json) : Result Error a =
+  match r with | Ok j -> Ok (f j) | Err e -> Err e
+
+-- `go ()`, if `ids` are snowflakes and `tokens` are tokens; otherwise
+-- `Refused`, and nothing sent. Text that is neither could make a path that
+-- is another one: `../../channels/1/messages`.
+fun guard (ids : [String]) (tokens : [String]) (go : () -> Result Error a ! e)
+    : Result Error a ! e =
+  match V.find (\x -> not (snowflake x)) ids with
+  | Just bad -> Err (Refused "`${S.take bad 40}` is not an id")
+  | None ->
+      if V.any (\t -> not (tokenLike t)) tokens then
+        Err (Refused "an interaction's token that is not one")
+      else go ()
+
+fun snowflake (x : String) : Bool =
+  S.byteLength x > 0 and S.byteLength x <= 20 and V.all (\c -> c >= '0' and c <= '9') (S.chars x)
+
+fun tokenLike (t : String) : Bool =
+  S.byteLength t > 0
+    and t != "."
+    and t != ".."
+    and V.all
+      (\c ->
+        (c >= 'a' and c <= 'z')
+          or (c >= 'A' and c <= 'Z')
+          or (c >= '0' and c <= '9')
+          or c == '.'
+          or c == '_'
+          or c == '-')
+      (S.chars t)
+
+fun done (r : Result Error Json) : Result Error () = match r with | Ok _ -> Ok () | Err e -> Err e
+
+-- --- the gateway -------------------------------------------------------------
+
+-- What GET /gateway/bot says: where to connect, how many shards Discord
+-- suggests, and how many sessions may still be started today.
+@derive(Debug, PartialEq)
+@pub record GatewayInfo = {
+  url : String,
+  shards : Int,
+  sessionsLeft : Int,
+  -- Milliseconds until the day's sessions are counted afresh.
+  resetAfter : Int,
+  maxConcurrency : Int
+}
+
+@pub fun gatewayInfo (ctx : Context) : Result Error GatewayInfo ! { Net, Time, Thread | e } =
+  match call ctx.rest "GET" "/gateway/bot" None with
+  | Err e -> Err e
+  | Ok j ->
+      if str "url" j == "" then Err (Malformed "GET /gateway/bot gave no url")
+      else
+        (let limit = obj "session_start_limit" j in
+         Ok
+           (GatewayInfo {
+              url = str "url" j,
+              shards = int "shards" j,
+              sessionsLeft = int "remaining" limit,
+              resetAfter = int "reset_after" limit,
+              maxConcurrency = int "max_concurrency" limit
+            }))
+
+-- The id of the bot's own application.
+@pub fun applicationId (ctx : Context) : Result Error Id ! { Net, Time, Thread | e } =
+  mapOk (\j -> str "id" j) (call ctx.rest "GET" "/applications/@me" None)
+
+-- --- messages ----------------------------------------------------------------
+
+@pub fun createMessage (ctx : Context) (channel : Id) (c : Content)
+    : Result Error Message ! { Net, Time, Thread | e } =
+  mapOk
+    messageOf
+    (guard [channel] [] (\() ->
+       call ctx.rest "POST" "/channels/${channel}/messages" (Just (contentJson c))))
+
+-- `c`, as a reply to `m`, in its channel.
+@pub fun reply (ctx : Context) (m : Message) (c : Content)
+    : Result Error Message ! { Net, Time, Thread | e } =
+  createMessage ctx m.channelId (replyingTo m.id c)
+
+@pub fun editMessage (ctx : Context) (channel : Id) (message : Id) (c : Content)
+    : Result Error Message ! { Net, Time, Thread | e } =
+  mapOk
+    messageOf
+    (guard [channel, message] [] (\() ->
+       call ctx.rest "PATCH" "/channels/${channel}/messages/${message}" (Just (contentJson c))))
+
+@pub fun deleteMessage (ctx : Context) (channel : Id) (message : Id)
+    : Result Error () ! { Net, Time, Thread | e } =
+  done
+    (guard [channel, message] [] (\() ->
+       call ctx.rest "DELETE" "/channels/${channel}/messages/${message}" None))
+
+-- --- channels and guilds -----------------------------------------------------
+
+@pub fun getChannel (ctx : Context) (channel : Id)
+    : Result Error Channel ! { Net, Time, Thread | e } =
+  mapOk channelOf (guard [channel] [] (\() -> call ctx.rest "GET" "/channels/${channel}" None))
+
+@pub fun getGuild (ctx : Context) (guild : Id) : Result Error Guild ! { Net, Time, Thread | e } =
+  mapOk guildOf (guard [guild] [] (\() -> call ctx.rest "GET" "/guilds/${guild}" None))
+
+-- --- application commands ---------------------------------------------------
+
+-- Make the application's global commands exactly `commands`, each as
+-- `Murmur.Command.commandJson` writes it: those not among them are deleted.
+-- Global commands can take a while to show everywhere.
+@pub fun putGlobalCommands (ctx : Context) (application : Id) (commands : [Json])
+    : Result Error [Json] ! { Net, Time, Thread | e } =
+  mapOk
+    asList
+    (guard [application] [] (\() ->
+       call ctx.rest "PUT" "/applications/${application}/commands" (Just (J.jArray commands))))
+
+-- The same for one guild's commands, which show at once: what to develop
+-- with.
+@pub fun putGuildCommands (ctx : Context) (application : Id) (guild : Id) (commands : [Json])
+    : Result Error [Json] ! { Net, Time, Thread | e } =
+  mapOk
+    asList
+    (guard [application, guild] [] (\() ->
+       call
+         ctx.rest
+         "PUT"
+         "/applications/${application}/guilds/${guild}/commands"
+         (Just (J.jArray commands))))
+
+fun asList (j : Json) : [Json] = match J.asArray j with | Just xs -> xs | None -> []
+
+-- --- answering interactions --------------------------------------------------
+--
+-- An interaction has to be answered within three seconds, once: with a
+-- message (`respond`), or with a promise of one (`defer`), after which there
+-- are fifteen minutes to `editReply` and `followUp`.
+
+fun callback (ctx : Context) (i : Interaction) (kind : Int) (d : Maybe Json)
+    : Result Error () ! { Net, Time, Thread | e } =
+  let fields =
+    match d with
+    | Just x -> [("type", J.jInt kind), ("data", x)]
+    | None -> [("type", J.jInt kind)]
+  in done
+       (guard [i.id] [reveal i.token] (\() ->
+          call
+            ctx.rest
+            "POST"
+            "/interactions/${i.id}/${reveal i.token}/callback"
+            (Just (J.jObject fields))))
+
+-- Answer with a message.
+@pub fun respond (ctx : Context) (i : Interaction) (c : Content)
+    : Result Error () ! { Net, Time, Thread | e } =
+  callback ctx i 4 (Just (contentJson c))
+
+-- Answer that a message is coming: the user sees the bot thinking. Pass
+-- `True` for one only they will see.
+@pub fun defer (ctx : Context) (i : Interaction) (ephemeral : Bool)
+    : Result Error () ! { Net, Time, Thread | e } =
+  callback ctx i 5 (if ephemeral then Just (J.jObject [("flags", J.jInt 64)]) else None)
+
+-- For a button or a menu: answer that the message it is on will be edited,
+-- with nothing shown meanwhile.
+@pub fun deferUpdate (ctx : Context) (i : Interaction)
+    : Result Error () ! { Net, Time, Thread | e } =
+  callback ctx i 6 None
+
+-- Replace the answer: the promised message, after `defer`, or the one
+-- `respond` sent.
+@pub fun editReply (ctx : Context) (i : Interaction) (c : Content)
+    : Result Error Message ! { Net, Time, Thread | e } =
+  mapOk
+    messageOf
+    (guard [i.applicationId] [reveal i.token] (\() ->
+       call
+         ctx.rest
+         "PATCH"
+         "/webhooks/${i.applicationId}/${reveal i.token}/messages/@original"
+         (Just (contentJson c))))
+
+@pub fun deleteReply (ctx : Context) (i : Interaction)
+    : Result Error () ! { Net, Time, Thread | e } =
+  done
+    (guard [i.applicationId] [reveal i.token] (\() ->
+       call
+         ctx.rest
+         "DELETE"
+         "/webhooks/${i.applicationId}/${reveal i.token}/messages/@original"
+         None))
+
+-- Another message, after the answer.
+@pub fun followUp (ctx : Context) (i : Interaction) (c : Content)
+    : Result Error Message ! { Net, Time, Thread | e } =
+  mapOk
+    messageOf
+    (guard [i.applicationId] [reveal i.token] (\() ->
+       call
+         ctx.rest
+         "POST"
+         "/webhooks/${i.applicationId}/${reveal i.token}"
+         (Just (contentJson c))))

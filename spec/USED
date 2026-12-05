@@ -1,0 +1,56 @@
+# What Murmur uses of Discord's HTTP API: each operation it calls, and each
+# schema it reads or writes. The spec-watch workflow reports changes to
+# these first. Keep it in step with src/Api.mw and src/Model.mw.
+#
+# The spec covers HTTP only: the gateway's events and payloads
+# (src/Gateway.mw, src/Event.mw) are not in it.
+
+op GET /gateway/bot
+op GET /applications/@me
+op GET /channels/{channel_id}
+op POST /channels/{channel_id}/messages
+op PATCH /channels/{channel_id}/messages/{message_id}
+op DELETE /channels/{channel_id}/messages/{message_id}
+op GET /guilds/{guild_id}
+op PUT /applications/{application_id}/commands
+op PUT /applications/{application_id}/guilds/{guild_id}/commands
+op POST /interactions/{interaction_id}/{interaction_token}/callback
+op POST /webhooks/{webhook_id}/{webhook_token}
+op PATCH /webhooks/{webhook_id}/{webhook_token}/messages/@original
+op DELETE /webhooks/{webhook_id}/{webhook_token}/messages/@original
+
+schema GatewayBotResponse
+schema PrivateApplicationResponse
+schema GuildChannelResponse
+schema PrivateChannelResponse
+schema PrivateGroupChannelResponse
+schema ThreadResponse
+schema GuildWithCountsResponse
+schema MessageResponse
+schema MessageCreateRequest
+schema MessageEditRequestPartial
+schema MessageReferenceRequest
+schema MessageAllowedMentionsRequest
+schema RichEmbed
+schema RichEmbedField
+schema UserResponse
+schema ApplicationCommandUpdateRequest
+schema ApplicationCommandResponse
+schema ApplicationCommandType
+schema ApplicationCommandOptionType
+schema ApplicationCommandStringOption
+schema ApplicationCommandIntegerOption
+schema ApplicationCommandBooleanOption
+schema ApplicationCommandUserOption
+schema ApplicationCommandChannelOption
+schema ApplicationCommandRoleOption
+schema ApplicationCommandMentionableOption
+schema ApplicationCommandNumberOption
+schema ApplicationCommandAttachmentOption
+schema InteractionTypes
+schema InteractionCallbackTypes
+schema CreateMessageInteractionCallbackRequest
+schema IncomingWebhookRequestPartial
+schema IncomingWebhookUpdateRequestPartial
+schema RatelimitedResponse
+schema ErrorResponse
