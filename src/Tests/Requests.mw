@@ -242,6 +242,7 @@ def interaction : Interaction =
           url = "wss://gateway.discord.gg",
           shards = 1,
           sessionsLeft = 999,
+          resetAfter = 0,
           maxConcurrency = 1
         }))
     "GET /gateway/bot"
@@ -318,3 +319,19 @@ fun refused (r : Result Error a) : Bool = match r with | Err (Refused _) -> True
       (match second with | Err (RateLimited _) -> True | _ -> False)
       "every route held, and not slept"
   in assertTrue (took + took2 < 1000000000) "both at once"
+
+-- A `#` in a query, and headers this package sets itself, are refused too.
+@test fun reservedHeadersAndFragmentsAreRefused () =
+  let api = fakeApi (\n req -> json 200 sentMessage) in
+  let ctx = detached (restAt api.base (token secret)) "" in
+  let hash = callWith ctx.rest "GET" "/guilds/1?with_counts=true#x" None [] in
+  let host = callWith ctx.rest "GET" "/guilds/1" None [("Host", "evil.example")] in
+  let auth = callWith ctx.rest "GET" "/guilds/1" None [("authorization", "Bot other")] in
+  let length = callWith ctx.rest "GET" "/guilds/1" None [("Content-Length", "0")] in
+  let seen = requests api in
+  let x = shutdown api in
+  let a = assertTrue (refused hash) "a fragment" in
+  let b = assertTrue (refused host) "Host" in
+  let c = assertTrue (refused auth) "Authorization, in any case" in
+  let d = assertTrue (refused length) "Content-Length" in
+  assertEq (V.len seen) 0 "nothing reached the server"

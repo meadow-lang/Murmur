@@ -127,6 +127,8 @@ fun payload (op : Int) (d : Json) : String = J.render (J.jObject [("op", J.jInt 
 @pub data Action
   -- Send this text.
   = Send String
+  -- Send this IDENTIFY: a payload of its own, since IDENTIFYs are rationed.
+  | Identify String
   -- Start the heartbeat: every this many milliseconds, the first after a
   -- random part of one.
   | StartHeartbeat Int
@@ -195,7 +197,10 @@ fun got (s : Session) (p : Payload) : (Session, [Action]) =
        (let hello = { s | interval, acked = True } in
         (
           hello,
-          [StartHeartbeat interval, Send (if canResume hello then resume hello else identify hello)]
+          [
+            StartHeartbeat interval,
+            if canResume hello then Send (resume hello) else Identify (identify hello)
+          ]
         )))
   else if p.op == heartbeatAckOp then ({ s | acked = True }, [])
   else if p.op == heartbeatOp then (s, [Send (heartbeat s)])

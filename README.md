@@ -65,7 +65,8 @@ including any Discord adds later. Each model keeps the JSON it was read from
 as `raw`, for the fields it does not name.
 
 Each event's handlers run on a thread of their own, at most
-`withConcurrency` at once, so a slow one holds up nothing -- not the
+`withConcurrency` at once, with at most a thousand events waiting (more are
+dropped, and the log says so), so a slow one holds up nothing -- not the
 heartbeat, not the next event -- and two may run at once. A handler is given
 a `Context`: `stop ctx` ends the bot (`run` answers `Ok ()`), and
 `setPresence ctx "idle" "chess"` and `sendGateway ctx op data` talk to the
@@ -117,7 +118,9 @@ response says, and a request whose waits would take longer than its
 every handler.
 
 An id that is not a snowflake, a token with anything but letters, digits,
-`.`, `_` and `-` in it, or a header with a line break is `Refused`, and
+`.`, `_` and `-` in it, a `#` in a path, a header with a line break, or one
+this package sets itself (`Host`, `Authorization`, `Content-Length`,
+`Transfer-Encoding`, `Connection`) is `Refused`, and
 nothing is sent: none of them can make a request into another. An
 `X-Audit-Log-Reason` is percent-encoded, as Discord asks.
 
@@ -128,7 +131,8 @@ Unknown Channel, 50013 Missing Permissions), `Unauthorized`, `RateLimited ms`,
 ## The gateway
 
 `run` asks `GET /gateway/bot` where to connect -- a gateway it is told of
-has to be `wss://` on discord.gg, as does a session's resume URL; one named
+has to be `wss://`, on port 443, of a host under discord.gg, as does a
+session's resume URL; one named
 with `withGateway` may be anything -- and then:
 
 - after HELLO, heartbeats on a thread of its own, the first after a random
@@ -145,12 +149,14 @@ with `withGateway` may be anything -- and then:
   stops, with `Gateway code why`.
 
 It does not hammer a gateway that turns it away. Every reconnect has a
-random part, and sessions that end before READY or RESUMED, one after
-another, are followed by longer and longer waits, from a second to a
-minute. There are at least five seconds between two IDENTIFYs. And since
-Discord resets the token of a bot that starts its thousand sessions a day,
-a run stops, with `Gateway 0 …`, rather than identify when the API says five
-or fewer are left.
+random part, and sessions that end before READY or RESUMED -- or less than a
+minute after -- one after another, are followed by longer and longer waits,
+from a second to a minute. A connection that has had no HELLO in 25 seconds
+is given up on, and counts the same. Two IDENTIFYs go at least five seconds
+apart, timed from when each was sent. And since Discord resets the token of
+a bot that starts its thousand sessions a day, when the API says five or
+fewer are left a run asks again, and waits for them to be counted afresh
+(`reset_after`) rather than identify.
 
 `Murmur.Gateway` is the protocol as a pure state machine, `step session
 input`, which the tests drive directly.

@@ -63,6 +63,8 @@ fun done (r : Result Error Json) : Result Error () = match r with | Ok _ -> Ok (
   url : String,
   shards : Int,
   sessionsLeft : Int,
+  -- Milliseconds until the day's sessions are counted afresh.
+  resetAfter : Int,
   maxConcurrency : Int
 }
 
@@ -78,6 +80,7 @@ fun done (r : Result Error Json) : Result Error () = match r with | Ok _ -> Ok (
               url = str "url" j,
               shards = int "shards" j,
               sessionsLeft = int "remaining" limit,
+              resetAfter = int "reset_after" limit,
               maxConcurrency = int "max_concurrency" limit
             }))
 

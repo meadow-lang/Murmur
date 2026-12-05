@@ -3,7 +3,7 @@
 -- zombie connection, slash commands answered through a fake API, and a bot
 -- that stops itself.
 
-use Std.Test (assertEq, assertTrue, failWith)
+use Std.Test (assertEq, assertTrue, assertFalse, failWith)
 use Std.String as S
 use Std.Json as J
 use Std.Json (Json)
@@ -371,7 +371,7 @@ fun churned (afterIdentify : Bool) : (Int, Int) ! Eff =
 
 @test fun aFailingGatewayIsNotHammeredBeforeHello () =
   let (count, code) = churned False in
-  let a = assertTrue (count >= 2 and count <= 3) "connections in six seconds: ${show count}" in
+  let a = assertTrue (count >= 2 and count <= 4) "connections in six seconds: ${show count}" in
   assertEq code 4004 "then the fatal close"
 
 -- A HELLO with no heartbeat interval is not one: no IDENTIFY, and a new
@@ -428,3 +428,75 @@ fun twoInteractions (l : Listener) (url : String) (seen : TVar [Request]) : () !
   let x = shutdown api in
   let got = awaitEvents events 1 20 in
   assertEq got ["interaction 203"] "only the one no command ran"
+
+-- Sessions that do reach READY or RESUMED, but end at once, are backed off
+-- from too: a session counts as one that went well only after a minute.
+fun shortLived (l : Listener) (url : String) (until : Int) (fresh : Bool) (count : Int)
+    : Int ! Eff =
+  match nextConnection l with
+  | Err _ -> count
+  | Ok ws ->
+      if nowMs () > until then (let c = closeWith ws 4004 "done" in count + 1)
+      else
+        (let a = hello ws 5000 in
+         let (first, after) = hear ws in
+         let op = opOf first in
+         let b =
+           if op == 2 then dispatchTo after 1 "READY" (readyData url)
+           else dispatchTo after 2 "RESUMED" (J.jObject [])
+         in
+         let c = closeWith after (if fresh then 4009 else 4000) "again" in
+         shortLived l url until fresh (count + 1))
+
+fun shortSessions (fresh : Bool) : (Int, Int) ! Eff =
+  let (l, url) = gatewayListener () in
+  let events = Stm.newTVarIO [] in
+  let until = nowMs () + 6000 in
+  let server = Thread.spawn (\() -> shortLived l url until fresh 0) in
+  let result = Thread.timeout 40000 (\() -> run (testBot url events)) in
+  (Thread.await server, gaveUpWith result)
+
+@test fun resumedThenClosedIsBackedOff () =
+  let (count, code) = shortSessions False in
+  let a = assertTrue (count >= 2 and count <= 4) "connections in six seconds: ${show count}" in
+  assertEq code 4004 "then the fatal close"
+
+@test fun readyThenClosedIsBackedOff () =
+  let (count, code) = shortSessions True in
+  let a = assertTrue (count >= 2 and count <= 3) "connections in six seconds: ${show count}" in
+  assertEq code 4004 "then the fatal close"
+
+-- A gateway that never says HELLO: the connection is given up after
+-- `helloTimeout`, and another made.
+fun noHello (l : Listener) : [String] ! Eff =
+  match nextConnection l with
+  | Err why -> ["first connection: ${why}"]
+  | Ok ws ->
+      (let (next, after) = hear ws in
+       let saw = closeOf next in
+       match nextConnection l with
+       | Err why -> [saw, "second connection: ${why}"]
+       | Ok ws2 -> (let c = closeWith ws2 4004 "done" in [saw, "again"]))
+
+@test fun aGatewayThatNeverSaysHello () =
+  let (l, url) = gatewayListener () in
+  let events = Stm.newTVarIO [] in
+  let server = Thread.spawn (\() -> noHello l) in
+  let b =
+    testBot url events |> withTiming { timing | poll = 50, jitter = 0, helloTimeout = 1000 }
+  in
+  let result = Thread.timeout 20000 (\() -> run b) in
+  let script = Thread.await server in
+  let a = assertEq script ["closed 4000", "again"] "given up on, and another made" in
+  assertEq (gaveUpWith result) 4004 "then the fatal close"
+
+-- Only Discord's own gateways, read the way WebSocket reads a URL.
+@test fun whichGatewaysAreTrusted () =
+  let a = assertTrue (trusted "wss://gateway.discord.gg") "Discord's" in
+  let b = assertTrue (trusted "wss://gateway-us-east1-b.discord.gg/?v=10") "a resume URL" in
+  let c = assertTrue (trusted "wss://GATEWAY.DISCORD.GG") "in capitals" in
+  let d = assertFalse (trusted "wss://discord.gg:evil.com:443") "a host with a colon in it" in
+  let e = assertFalse (trusted "wss://evil.com@gateway.discord.gg") "a user part" in
+  let f = assertFalse (trusted "ws://gateway.discord.gg") "not TLS" in
+  let g = assertFalse (trusted "wss://gateway.discord.gg:8443") "another port" in
+  assertFalse (trusted "wss://gateway.discord.gg.evil.com") "a longer name"

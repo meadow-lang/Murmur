@@ -197,7 +197,9 @@ def main(pinned, latest, used_path):
     ]
     body = "\n".join(lines)
     if len(body) > LIMIT:
-        body = body[:LIMIT] + "\n\n…(cut short: see the compare link)\n"
+        # Cut at a line's end, so that no code span is left open.
+        cut = body.rfind("\n", 0, LIMIT)
+        body = body[:cut if cut > 0 else 0] + "\n\n…(cut short: see the compare link)\n"
     sys.stdout.write(body)
 
 

@@ -44,6 +44,10 @@ fun sent (actions : [Action]) : [Int] =
           (match parsePayload text with
            | Just (pl : Payload) -> [pl.op]
            | None -> [])
+      | Identify text ->
+          (match parsePayload text with
+           | Just (pl : Payload) -> [pl.op]
+           | None -> [])
       | _ -> [])
     actions
 

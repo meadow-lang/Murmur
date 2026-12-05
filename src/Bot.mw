@@ -18,16 +18,18 @@
 -- close code says trying again cannot help or a handler calls `stop`.
 --
 -- It is careful with Discord's patience. Sessions that end before READY or
--- RESUMED, one after another, are followed by longer and longer waits, from
--- one second to `maxBackoff`, each with a random part; there are at least
--- five seconds between two IDENTIFYs; a run stops when Discord says only
--- `sessionReserve` sessions are left for the day, since a bot that uses
--- them all has its token reset; and handlers' gateway sends are kept under
--- Discord's 120 a minute.
+-- RESUMED, or within `steadyAfter` of it, one after another, are followed by
+-- longer and longer waits, from one second to `maxBackoff`, each with a
+-- random part; a connection with no HELLO in `helloTimeout` is given up and
+-- counts the same; two IDENTIFYs go at least five seconds apart, timed from
+-- when each was sent; when Discord says only `sessionReserve` sessions are
+-- left for the day -- a bot that uses them all has its token reset -- a run
+-- waits for them to be counted afresh rather than identify; and handlers'
+-- gateway sends are kept under Discord's 120 a minute.
 --
 -- Each event goes to its handlers on a thread of its own, at most
--- `concurrency` at once, so a slow handler holds up nothing else -- and two
--- events' handlers may run at once.
+-- `concurrency` at once, with at most `maxQueued` waiting, so a slow handler
+-- holds up nothing else -- and two events' handlers may run at once.
 
 use Std.Json (Json)
 use Std.Stm as Stm
@@ -40,7 +42,8 @@ use Std.Log as Log
 use Std.String as S
 use Std.Collections.Vector as V
 use WebSocket as Ws
-use WebSocket (Socket)
+use WebSocket (Socket, Url)
+use Std.Maybe as M
 use WebSocket.Message (Text, Close)
 use Murmur.Secret as Secret
 use Murmur.Secret (Token, redact)
@@ -48,7 +51,7 @@ use Murmur.Rest (Rest, Error, restAt, discordApi, errorMessage)
 use Murmur.Rest.Error (Gateway)
 use Murmur.Api (gatewayInfo, GatewayInfo, putGlobalCommands, putGuildCommands)
 use Murmur.Model (Id, Message, Interaction, InteractionKind)
-use Murmur.Event (Event, ReadyInfo, eventOf)
+use Murmur.Event (Event, ReadyInfo, eventOf, eventName)
 use Murmur.Intent (Intent, intentBits)
 use Murmur.Command (Command, commandJson, dispatch)
 use Murmur.Context (Context, stopped)
@@ -75,10 +78,21 @@ use Murmur.Gateway (Session, Action, Input)
   -- again after an INVALID_SESSION: Discord asks for one to five seconds.
   jitter : Int,
   -- The longest wait between sessions that fail one after another.
-  maxBackoff : Int
+  maxBackoff : Int,
+  -- How long a new connection waits for HELLO before it gives up on it.
+  helloTimeout : Int
 }
 
-@pub def timing : Timing = Timing { poll = 250, jitter = 4000, maxBackoff = 60000 }
+@pub def timing : Timing =
+  Timing { poll = 250, jitter = 4000, maxBackoff = 60000, helloTimeout = 25000 }
+
+-- How long, in milliseconds, a session has to last after READY or RESUMED
+-- to count as one that went well: one that ends sooner is backed off from
+-- as one that never got there.
+@pub def steadyAfter : Int = 60000
+
+-- The most events waiting for a handler; more are dropped, and said so.
+@pub def maxQueued : Int = 1000
 
 -- The least time between two IDENTIFYs, in milliseconds: Discord allows one
 -- per five seconds for a bot of one shard at a time.
@@ -208,16 +222,17 @@ record Run = {
   -- Whether the commands have been registered: once a run, at its first
   -- READY.
   registered : Bool,
-  -- Sessions in a row that ended before READY or RESUMED.
+  -- Sessions in a row that ended before READY or RESUMED, or soon after.
   failures : Int,
-  -- Whether this connection has reached READY or RESUMED.
-  reached : Bool,
+  -- When this connection reached READY or RESUMED, or -1.
+  reachedAt : Int,
   -- When, by the monotonic clock, the last IDENTIFY went; and how many
   -- sessions Discord says are left today (-1 where it was not asked).
   lastIdentify : Int,
   sessionsLeft : Int,
-  -- Where events go to be handled.
-  events : Channel (Maybe (Context, Event))
+  -- Where events go to be handled, and how many are waiting there.
+  events : Channel (Maybe (Context, Event)),
+  queued : TVar Int
 }
 
 -- One connection's own state: its heartbeat's thread, the count of beats it
@@ -227,7 +242,9 @@ record Beat = {
   ticks : TVar Int,
   seen : Int,
   minuteStart : Int,
-  sent : Int
+  sent : Int,
+  -- HELLO is to come by this, or the connection is given up.
+  helloBy : Int
 }
 
 -- What a connection ended in.
@@ -265,8 +282,9 @@ fun clock () : Int ! Eff = Time.monotonic () / 1000000
              "the API gave a gateway that is not wss:// on discord.gg: ${redact b.token url}")
       else
         (let events = Thread.newChannel () in
+         let queued = Stm.newTVarIO 0 in
          let slots = Stm.newTVarIO b.concurrency in
-         let pool = Thread.spawn (\() -> dispatcher b events slots) in
+         let pool = Thread.spawn (\() -> dispatcher b events queued slots) in
          let s = G.session b.token b.intents b.shard b.shards in
          let start =
            Run {
@@ -276,10 +294,11 @@ fun clock () : Int ! Eff = Time.monotonic () / 1000000
              named,
              registered = False,
              failures = 0,
-             reached = False,
+             reachedAt = 0 - 1,
              lastIdentify = 0 - identifyGap,
              sessionsLeft = left,
-             events
+             events,
+             queued
            }
          in
          let result = connectLoop start s False 0 in
@@ -291,23 +310,20 @@ fun urlOf (r : Result Error GatewayInfo) : Result Error (String, Int) =
   | Ok (g : GatewayInfo) -> Ok (g.url, g.sessionsLeft)
   | Err e -> Err e
 
--- Whether a gateway URL the API or READY gave may be connected to: `wss://`,
--- on discord.gg.
+-- Whether a gateway URL the API or READY gave may be connected to:
+-- `wss://`, on port 443, of a host of letters, digits, dots and dashes
+-- under discord.gg -- read as `WebSocket` will read it to connect.
 @pub fun trusted (url : String) : Bool =
-  if not (S.startsWith "wss://" url) then False
-  else
-    let rest = S.drop url 6 in
-    let stop =
-      V.foldl
-        (\best sep ->
-          match S.indexOf sep rest with
-          | Just j -> min best j
-          | None -> best)
-        (S.byteLength rest)
-        ["/", "?", ":"]
-    in
-    let host = S.toLower (S.take rest stop) in
-    host == "discord.gg" or S.endsWith ".discord.gg" host
+  match Ws.parseUrl url with
+  | Err _ -> False
+  | Ok (u : Url) ->
+      (let host = S.toLower u.host in
+       u.secure
+         and u.port == 443
+         and S.endsWith ".discord.gg" host
+         and V.all
+           (\c -> (c >= 'a' and c <= 'z') or (c >= '0' and c <= '9') or c == '.' or c == '-')
+           (S.chars host))
 
 -- How long to wait after `failures` sessions in a row ended before READY:
 -- a second, doubling, to at most `cap`; nothing after a session that got
@@ -327,15 +343,10 @@ fun connectLoop (run : Run) (s : Session) (resuming : Bool) (wait : Int) : Resul
   else
     let identifying = not (resuming and G.canResume s) in
     if identifying and run.sessionsLeft >= 0 and run.sessionsLeft <= sessionReserve then
-      (let l =
-         Log.error "gateway: only ${show run.sessionsLeft} sessions are left today; stopping"
-       in Err
-            (Gateway
-               0
-               "only ${show run.sessionsLeft} of today's sessions are left: wait for them to be reset"))
+      (match sessionsAgain run with
+       | Just more -> connectLoop more s resuming 0
+       | None -> Ok ())
     else
-      let gap = run.lastIdentify + identifyGap - clock () in
-      let g = if identifying and gap > 0 then Time.sleep gap else () in
       let target =
         if resuming and not run.named and not (trusted s.resumeUrl) then G.forgetResumeUrl s else s
       in match Ws.connectWith gatewayConfig (G.connectUrl target run.gateway resuming) with
@@ -349,32 +360,50 @@ fun connectLoop (run : Run) (s : Session) (resuming : Bool) (wait : Int) : Resul
                   (if identifying then "gateway: connected, to identify"
                    else "gateway: connected, to resume")
               in
-              let counted =
-                if identifying then
-                  {
-                    run | lastIdentify = clock (),
-                    sessionsLeft =
-                      if run.sessionsLeft > 0 then run.sessionsLeft - 1 else run.sessionsLeft,
-                    reached = False
-                  }
-                else { run | reached = False }
-              in
+              let counted = { run | reachedAt = 0 - 1 } in
               let beat =
                 Beat {
                   task = None,
                   ticks = Stm.newTVarIO 0,
                   seen = 0,
                   minuteStart = clock (),
-                  sent = 0
+                  sent = 0,
+                  helloBy = clock () + run.bot.timing.helloTimeout
                 }
               in match connection counted s ws beat with
                  | Again next s2 resume wait2 ->
                      connectLoop
-                       { next | failures = if next.reached then 0 else next.failures + 1 }
+                       { next | failures = if steady next then 0 else next.failures + 1 }
                        s2
                        resume
                        wait2
                  | Finish next result -> result)
+
+-- Whether the connection that just ended went well: it reached READY or
+-- RESUMED, and lasted `steadyAfter` after.
+fun steady (run : Run) : Bool ! Eff = run.reachedAt >= 0 and clock () - run.reachedAt >= steadyAfter
+
+-- When the day's sessions have run low: asked about again, and waited for
+-- until Discord counts them afresh, a minute at a time so that a stop is
+-- seen. `None` if the bot was stopped meanwhile.
+fun sessionsAgain (run : Run) : Maybe Run ! Eff =
+  if stopped run.ctx then None
+  else
+    match gatewayInfo run.ctx with
+    | Ok (g : GatewayInfo) ->
+        if g.sessionsLeft > sessionReserve then Just { run | sessionsLeft = g.sessionsLeft }
+        else
+          (let wait = max 1000 (min 86400000 g.resetAfter) in
+           let l =
+             Log.warn
+               "gateway: only ${show g.sessionsLeft} sessions are left today; waiting ${show (wait / 1000)} s for more"
+           in
+           let w = Time.sleep (min wait 60000) in
+           sessionsAgain run)
+    | Err e ->
+        (let l = Log.warn "gateway: cannot ask how many sessions are left: ${errorMessage e}" in
+         let w = Time.sleep 60000 in
+         sessionsAgain run)
 
 -- One connection, until it ends.
 fun connection (run : Run) (s : Session) (ws : Socket) (beat : Beat) : Next ! Eff =
@@ -383,6 +412,11 @@ fun connection (run : Run) (s : Session) (ws : Socket) (beat : Beat) : Next ! Ef
      let c = Ws.close ws 1000 "stopping" in
      let l = Log.info "gateway: stopped" in
      Finish run (Ok ()))
+  else if M.isNone beat.task and clock () > beat.helloBy then
+    (let c = Ws.close ws 4000 "no HELLO" in
+     let l =
+       Log.warn "gateway: no HELLO in ${show run.bot.timing.helloTimeout} ms; connecting again"
+     in Again run s (G.canResume s) 0)
   else
     let ticks = Stm.readTVarIO beat.ticks in
     if ticks > beat.seen then apply run s ws { beat | seen = ticks } Input.Beat
@@ -444,6 +478,20 @@ fun perform (run : Run) (s : Session) (ws : Socket) (beat : Beat) (actions : [Ac
       (match Ws.sendText ws text with
        | Ok _ -> perform run s ws { beat | sent = beat.sent + 1 } actions (i + 1)
        | Err e -> (let u = stopBeat beat in Again run s (G.canResume s) 0))
+  | Just (Action.Identify text) ->
+      -- At least `identifyGap` after the last, timed from when each went.
+      (let gap = run.lastIdentify + identifyGap - clock () in
+       let w = if gap > 0 then Time.sleep gap else () in
+       match Ws.sendText ws text with
+       | Ok _ ->
+           (let counted =
+              {
+                run | lastIdentify = clock (),
+                sessionsLeft =
+                  if run.sessionsLeft > 0 then run.sessionsLeft - 1 else run.sessionsLeft
+              }
+            in perform counted s ws { beat | sent = beat.sent + 1 } actions (i + 1))
+       | Err e -> (let u = stopBeat beat in Again { run | lastIdentify = clock () } s False 0))
   | Just (Action.StartHeartbeat interval) ->
       (let u = stopBeat beat in
        let first = G.firstBeat interval (toFloat (between 0 1000) / 1000.0) in
@@ -489,27 +537,43 @@ fun emit (run : Run) (e : Event) : Run ! Eff =
     | Event.Ready (r : ReadyInfo) ->
         (let ctx = { run.ctx | applicationId = r.applicationId } in
          let l = Log.info "gateway: ready as ${r.user.username}" in
-         let ready = { run | ctx = ctx, reached = True } in
+         let ready = { run | ctx = ctx, reachedAt = clock () } in
          if run.registered then ready else { (registerCommands ready) | registered = True })
-    | Event.Resumed -> (let l = Log.info "gateway: resumed" in { run | reached = True })
+    | Event.Resumed -> (let l = Log.info "gateway: resumed" in { run | reachedAt = clock () })
     | _ -> run
   in
-  let sent = Thread.send run.events (Just (run.ctx, e)) in
-  run
+  let room = Stm.atomically (\() -> enqueue run.queued) in
+  let sent =
+    if room then Thread.send run.events (Just (run.ctx, e))
+    else
+      Log.warn
+        "gateway: ${show maxQueued} events are waiting for handlers; dropped a ${eventName e}"
+  in run
+
+-- A place in the queue, if there are fewer than `maxQueued` waiting.
+fun enqueue (queued : TVar Int) : Bool ! { Stm | e } =
+  let n = Stm.readTVar queued in
+  if n >= maxQueued then False else (let w = Stm.writeTVar queued (n + 1) in True)
 
 -- The thread that hands events to handlers: each on a thread of its own,
 -- with at most `concurrency` running, until it is sent `None`.
-fun dispatcher (b : Bot) (events : Channel (Maybe (Context, Event))) (slots : TVar Int) : () ! Eff =
+fun dispatcher
+    (b : Bot)
+    (events : Channel (Maybe (Context, Event)))
+    (queued : TVar Int)
+    (slots : TVar Int)
+    : () ! Eff =
   match Thread.receive events with
   | None -> ()
   | Just (ctx, e) ->
-      (let taken = Stm.atomically (\() -> takeSlot slots) in
+      (let out = Stm.atomically (\() -> Stm.modifyTVar queued (\n -> n - 1)) in
+       let taken = Stm.atomically (\() -> takeSlot slots) in
        let t =
          Thread.spawn (\() ->
            Thread.finally
              (\() -> Stm.atomically (\() -> Stm.modifyTVar slots (\n -> n + 1)))
              (\() -> deliver b ctx e))
-       in dispatcher b events slots)
+       in dispatcher b events queued slots)
 
 fun takeSlot (slots : TVar Int) : () ! { Stm | e } =
   let n = Stm.readTVar slots in

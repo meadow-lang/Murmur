@@ -150,6 +150,7 @@ fun checkRequest (method : String) (path : String) (extra : [(String, String)]) 
     segs then Just "a path segment that is not an id, a name or a token: `${S.take path cut}`"
   else if not (V.all queryChar (S.chars (S.drop path cut))) then
     Just "a query with a space or a control character"
+  else if S.contains "#" path then Just "a `#` in the path or the query"
   else
     V.foldl
       (\found h ->
@@ -157,11 +158,18 @@ fun checkRequest (method : String) (path : String) (extra : [(String, String)]) 
         | (Just why, _) -> Just why
         | (None, (n, v)) ->
             if n == "" or not (V.all tokenChar (S.chars n)) then Just "the header name `${n}`"
+            else if V.elem (S.toLower n) reserved then
+              Just "the header `${n}`, which this package sets itself"
             else if V.any (\c -> charCode c < 32 or charCode c == 127) (S.chars v) then
               Just "a line break or a control character in the header `${n}`"
             else None)
       None
       extra
+
+-- Headers a caller may not set: this package sets them, and a second of
+-- any would make the request mean something else.
+def reserved : [String] =
+  ["host", "authorization", "content-length", "transfer-encoding", "connection"]
 
 fun segmentChar (c : Char) : Bool =
   (c >= 'a' and c <= 'z')
@@ -275,7 +283,8 @@ fun exchange
       (match Net.connect u.host u.port with
        | Err why -> Err why
        | Ok plain ->
-           (match (if u.scheme == "https" then Tls.connect plain u.host else Ok plain) with
+           (let t0 = Net.setTimeout plain 30000 in
+            match (if u.scheme == "https" then Tls.connect plain u.host else Ok plain) with
             | Err why -> (let c = Net.close plain in Err why)
             | Ok s ->
                 (let t = Net.setTimeout s 30000 in
