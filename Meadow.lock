@@ -1,0 +1,17 @@
+# Written by meadow. Commit this file: it is what makes a build on
+# another machine the build you tested. Change it with `meadow update`.
+
+version = 1
+
+[[package]]
+name = "Base64"
+source = "git+https://github.com/meadow-lang/Base64?version=0.2.0"
+version = "0.2.0"
+rev = "6a2bb4aaff113e4d2ceec472d6847f601f0a1c90"
+tree = "92849f0e38ebba775c969fa3f95b974d539a31db"
+
+[[package]]
+name = "WebSocket"
+source = "git+https://github.com/meadow-lang/WebSocket?branch=initial"
+rev = "05239c6f7ae1ce25f7f6cca2f4a70406de23872e"
+tree = "9ebb46ef04fa3c1c42a76a11d2ca006e3d1e0799"

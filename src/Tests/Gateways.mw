@@ -1,0 +1,334 @@
+-- A bot run against a fake gateway that plays a script: identifying,
+-- heartbeats and their ACKs, RECONNECT and RESUME, INVALID_SESSION, a
+-- zombie connection, slash commands answered through a fake API, and a bot
+-- that stops itself.
+
+use Std.Test (assertEq, assertTrue, failWith)
+use Std.String as S
+use Std.Json as J
+use Std.Json (Json)
+use Std.Net (Listener)
+use Std.Http as Http
+use Std.Http (Request)
+use Std.Stm as Stm
+use Std.Stm (TVar)
+use Std.Thread as Thread
+use Std.Time as Time
+use Std.Collections.Vector as V
+use Std.Maybe as M
+use WebSocket as Ws
+use WebSocket (Socket)
+use Murmur.Bot
+use Murmur.Event (Event, eventName)
+use Murmur.Intent (Intent)
+use Murmur.Context (Context, stop, setPresence)
+use Murmur.Command (Command, slash, withOption, stringOption, required, argText)
+use Murmur.Api (respond, defer, followUp)
+use Murmur.Model (Message, text)
+use Murmur.Rest (Error, errorMessage)
+use Murmur.Rest.Error (Gateway)
+use Murmur.Tests.Fake
+
+-- --- scripts -----------------------------------------------------------------
+
+fun hello (ws : Socket) (interval : Int) : () ! Eff =
+  say ws 10 (J.jObject [("heartbeat_interval", J.jInt interval)])
+
+fun readyData (url : String) : Json =
+  J.jObject [
+    ("v", J.jInt 10),
+    ("session_id", J.jString "sess"),
+    ("resume_gateway_url", J.jString url),
+    (
+      "user",
+      J.jObject [("id", J.jString "1"), ("username", J.jString "murmur"), ("bot", J.jBool True)]
+    ),
+    ("application", J.jObject [("id", J.jString "app")]),
+    ("guilds", J.jArray [])
+  ]
+
+fun messageData (content : String) : Json =
+  J.jObject [
+    ("id", J.jString "m1"),
+    ("channel_id", J.jString "c1"),
+    ("content", J.jString content),
+    ("author", J.jObject [("id", J.jString "2"), ("username", J.jString "ann")])
+  ]
+
+fun opOf (j : Json) : Int = M.unwrapOr (0 - 1) (M.andThen J.asInt (J.get "op" j))
+
+fun closeOf (j : Json) : String =
+  match M.andThen J.asInt (J.get "close" j) with
+  | Just code -> "closed ${show code}"
+  | None -> "no close: ${J.render j}"
+
+fun textOf (key : String) (j : Json) : String =
+  match J.get key j with
+  | Just v -> (match J.asString v with | Just s -> s | None -> J.render v)
+  | None -> "?"
+
+-- Identify, READY, a message, a heartbeat acknowledged, RECONNECT; then a
+-- RESUME, RESUMED and an INVALID_SESSION that cannot be resumed; then a new
+-- IDENTIFY, and a close that ends it all.
+fun lifecycle (l : Listener) (url : String) : [String] ! Eff =
+  match nextConnection l with
+  | Err why -> ["first connection: ${why}"]
+  | Ok ws ->
+      (let a = hello ws 200 in
+       let (ident, ws) = hearOp ws 2 in
+       let d = dataOf ident in
+       let saw1 =
+         "identify ${show (textOf "token" d == secret)} ${textOf "intents" d} ${textOf "shard" d}"
+       in
+       let b = dispatchTo ws 1 "READY" (readyData url) in
+       let c = dispatchTo ws 2 "MESSAGE_CREATE" (messageData "hello") in
+       let (beat, ws) = hearOp ws 1 in
+       let saw2 = "heartbeat ${textOf "d" beat}" in
+       let e = say ws 11 (J.jNull ()) in
+       let f = say ws 7 (J.jNull ()) in
+       let (end1, ws) = hearOp ws 99 in
+       let saw3 = closeOf end1 in
+       match nextConnection l with
+       | Err why -> [saw1, saw2, saw3, "second connection: ${why}"]
+       | Ok ws2 ->
+           (let target = (Ws.requestOf ws2).target in
+            let g = hello ws2 200 in
+            let (res, ws2) = hearOp ws2 6 in
+            let saw4 = "resume ${textOf "session_id" (dataOf res)} ${textOf "seq" (dataOf res)}" in
+            let h = dispatchTo ws2 3 "RESUMED" (J.jObject []) in
+            let i = say ws2 9 (J.jBool False) in
+            let (end2, ws2) = hearOp ws2 99 in
+            let saw5 = closeOf end2 in
+            match nextConnection l with
+            | Err why -> [saw1, saw2, saw3, target, saw4, saw5, "third connection: ${why}"]
+            | Ok ws3 ->
+                (let j = hello ws3 200 in
+                 let (again, ws3) = hearOp ws3 2 in
+                 let k = dispatchTo ws3 1 "READY" (readyData url) in
+                 let m = closeWith ws3 4004 "Authentication failed" in
+                 [saw1, saw2, saw3, target, saw4, saw5, "op ${show (opOf again)}"])))
+
+fun testBot (gateway : String) (events : TVar [String]) : Bot =
+  bot secret
+    |> withGateway gateway
+    |> withApi "http://127.0.0.1:1"
+    |> withIntents [Intent.Guilds, Intent.GuildMessages]
+    |> withTiming { timing | poll = 50, jitter = 0 }
+    |> on (\ctx e -> note events (describe e))
+
+fun describe (e : Event) : String =
+  match e with
+  | Event.MessageCreate m -> "MESSAGE_CREATE ${m.content}"
+  | other -> eventName other
+
+fun note (events : TVar [String]) (what : String) : () ! Eff =
+  Stm.atomically (\() -> Stm.modifyTVar events (\xs -> V.pushBack xs what))
+
+-- What the handlers saw, once they have seen `n` things or two seconds
+-- have passed.
+fun awaitEvents (events : TVar [String]) (n : Int) (tries : Int) : [String] ! Eff =
+  let got = Stm.readTVarIO events in
+  if V.len got >= n or tries <= 0 then got
+  else (let s = Time.sleep 50 in awaitEvents events n (tries - 1))
+
+fun gaveUpWith (result : Maybe (Result Error ())) : Int =
+  match result with
+  | Just (Err (Gateway code _)) -> code
+  | Just (Err e) -> 0 - 2
+  | Just (Ok _) -> 0
+  | None -> 0 - 1
+
+@test fun aSessionsLife () =
+  let (l, url) = gatewayListener () in
+  let events = Stm.newTVarIO [] in
+  let server = Thread.spawn (\() -> lifecycle l url) in
+  let result = Thread.timeout 20000 (\() -> run (testBot url events)) in
+  let script = Thread.await server in
+  let seen = awaitEvents events 4 40 in
+  let a =
+    assertEq
+      script
+      [
+        "identify True 513 [0,1]", "heartbeat 2", "closed 4000", "/?v=10&encoding=json",
+        "resume sess 2", "closed 4000", "op 2"
+      ]
+      "what the gateway saw"
+  in
+  let b = assertEq (gaveUpWith result) 4004 "run ended with the fatal close" in
+  let c = assertTrue (V.elem "MESSAGE_CREATE hello" seen) "the message was handled" in
+  let d = assertTrue (V.elem "RESUMED" seen) "and the resume" in
+  assertEq (V.len (V.filter (\x -> x == "READY") seen)) 2 "and both READYs"
+
+-- A gateway that asks for a heartbeat, then acknowledges none: the bot
+-- answers the ask at once, and when a beat goes unanswered it gives up on
+-- the connection and resumes on a new one.
+fun zombie (l : Listener) (url : String) : [String] ! Eff =
+  match nextConnection l with
+  | Err why -> ["first connection: ${why}"]
+  | Ok ws ->
+      (let a = hello ws 150 in
+       let (ident, ws) = hearOp ws 2 in
+       let b = dispatchTo ws 1 "READY" (readyData url) in
+       let c = say ws 1 (J.jNull ()) in
+       let (asked, ws) = hear ws in
+       let saw1 = "asked, got op ${show (opOf asked)}" in
+       let saw2 = closeOf (ignoreUntilClosed ws 40) in
+       match nextConnection l with
+       | Err why -> [saw1, saw2, "second connection: ${why}"]
+       | Ok ws2 ->
+           (let d = hello ws2 150 in
+            let (res, ws2) = hearOp ws2 6 in
+            let e = closeWith ws2 4004 "Authentication failed" in
+            [saw1, saw2, "op ${show (opOf res)}"]))
+
+-- Whatever comes, unanswered, until the connection closes.
+fun ignoreUntilClosed (ws : Socket) (tries : Int) : Json ! Eff =
+  match hear ws with
+  | (j, after) ->
+      if M.isSome (J.get "close" j) or tries <= 0 then j else ignoreUntilClosed after (tries - 1)
+
+@test fun aZombieConnectionIsReplaced () =
+  let (l, url) = gatewayListener () in
+  let events = Stm.newTVarIO [] in
+  let server = Thread.spawn (\() -> zombie l url) in
+  let result = Thread.timeout 20000 (\() -> run (testBot url events)) in
+  let script = Thread.await server in
+  let a = assertEq script ["asked, got op 1", "closed 4000", "op 6"] "heartbeat, zombie, resume" in
+  assertEq (gaveUpWith result) 4004 "then the fatal close"
+
+-- --- commands ----------------------------------------------------------------
+
+def ping : Command =
+  slash "ping" "Replies with pong" (\ctx i args -> let r = respond ctx i (text "pong") in ())
+
+def slow : Command =
+  slash "slow" "Takes its time" (\ctx i args ->
+    let d = defer ctx i False in
+    let what = M.unwrapOr "nothing" (argText "what" args) in
+    let f = followUp ctx i (text "${what} is done") in
+    ())
+    |> withOption (stringOption "what" "What to make" |> required)
+
+fun interactionData (id : String) (tok : String) (name : String) (options : [Json]) : Json =
+  J.jObject [
+    ("id", J.jString id),
+    ("application_id", J.jString "app"),
+    ("type", J.jInt 2),
+    ("token", J.jString tok),
+    ("channel_id", J.jString "c1"),
+    ("guild_id", J.jString "g1"),
+    (
+      "member",
+      J.jObject [("user", J.jObject [("id", J.jString "2"), ("username", J.jString "ann")])]
+    ),
+    (
+      "data",
+      J.jObject [
+        ("id", J.jString "cmd"),
+        ("name", J.jString name),
+        ("type", J.jInt 1),
+        ("options", J.jArray options)
+      ]
+    )
+  ]
+
+fun commands (l : Listener) (url : String) (seen : TVar [Request]) : [Request] ! Eff =
+  match nextConnection l with
+  | Err why -> []
+  | Ok ws ->
+      (let a = hello ws 5000 in
+       let (ident, ws) = hearOp ws 2 in
+       let b = dispatchTo ws 1 "READY" (readyData url) in
+       let c = dispatchTo ws 2 "INTERACTION_CREATE" (interactionData "i1" "tok1" "ping" []) in
+       let d =
+         dispatchTo
+           ws
+           3
+           "INTERACTION_CREATE"
+           (interactionData
+              "i2"
+              "tok2"
+              "slow"
+              [J.jObject [
+                 ("name", J.jString "what"),
+                 ("type", J.jInt 3),
+                 ("value", J.jString "tea")
+               ]])
+       in
+       let got = awaitSeen seen 4 in
+       let e = closeWith ws 4004 "done" in
+       got)
+
+@test fun slashCommandsAreRegisteredAndAnswered () =
+  let api =
+    fakeApi (\n (req : Request) ->
+      if S.endsWith "/callback" req.path then Http.text 204 ""
+      else
+        json
+          200
+          (if req.method == "PUT" then "[]"
+           else "{\"id\":\"m9\",\"channel_id\":\"c1\",\"content\":\"x\"}"))
+  in
+  let (l, url) = gatewayListener () in
+  let events = Stm.newTVarIO [] in
+  let seen = api.seen in
+  let server = Thread.spawn (\() -> commands l url seen) in
+  let b = testBot url events |> withApi api.base |> withCommands [ping, slow] |> registerIn "g1" in
+  let result = Thread.timeout 20000 (\() -> run b) in
+  let reqs = Thread.await server in
+  let x = shutdown api in
+  let lines = V.map (\(q : Request) -> "${q.method} ${q.path} ${Http.requestText q}") reqs in
+  let has = \prefix -> V.any (\line -> S.startsWith prefix line) lines in
+  let a = assertEq (gaveUpWith result) 4004 "the run ended" in
+  let c =
+    assertTrue
+      (has
+         "PUT /applications/app/guilds/g1/commands [{\"name\":\"ping\",\"description\":\"Replies with pong\",\"type\":1,\"options\":[]},{\"name\":\"slow\"")
+      "both commands registered in the guild, from their declarations"
+  in
+  let d =
+    assertTrue
+      (has "POST /interactions/i1/tok1/callback {\"type\":4,\"data\":{\"content\":\"pong\"")
+      "ping answered"
+  in
+  let e = assertTrue (has "POST /interactions/i2/tok2/callback {\"type\":5}") "slow deferred" in
+  let f =
+    assertTrue
+      (has "POST /webhooks/app/tok2 {\"content\":\"tea is done\"")
+      "then followed up, with its argument"
+  in
+  let seenEvents = awaitEvents events 3 40 in
+  assertEq
+    (V.len (V.filter (\x -> x == "INTERACTION_CREATE") seenEvents))
+    2
+    "the handler saw both interactions too"
+
+-- --- talking back, and stopping ----------------------------------------------
+
+fun presence (l : Listener) (url : String) : [String] ! Eff =
+  match nextConnection l with
+  | Err why -> ["connection: ${why}"]
+  | Ok ws ->
+      (let a = hello ws 5000 in
+       let (ident, ws) = hearOp ws 2 in
+       let b = dispatchTo ws 1 "READY" (readyData url) in
+       let (status, ws) = hearOp ws 3 in
+       let c = dispatchTo ws 2 "MESSAGE_CREATE" (messageData "stop") in
+       let (last, ws) = hearOp ws 99 in
+       ["presence ${textOf "status" (dataOf status)}", closeOf last])
+
+@test fun aHandlerTalksBackAndStopsTheBot () =
+  let (l, url) = gatewayListener () in
+  let events = Stm.newTVarIO [] in
+  let server = Thread.spawn (\() -> presence l url) in
+  let h =
+    {
+      handlers | ready = \ctx r -> setPresence ctx "idle" "chess",
+      message = \ctx (m : Message) -> if m.content == "stop" then stop ctx else ()
+    }
+  in
+  let b = testBot url events |> withHandlers h in
+  let result = Thread.timeout 20000 (\() -> run b) in
+  let script = Thread.await server in
+  let a = assertEq script ["presence idle", "closed 1000"] "a presence, then a clean close" in
+  assertEq (gaveUpWith result) 0 "and run answered Ok"

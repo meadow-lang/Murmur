@@ -1,0 +1,109 @@
+-- Models read from Discord's JSON, and what a bot sends written as it.
+
+use Std.Test (assertEq, assertTrue)
+use Std.Json as J
+use Std.Json (Json)
+use Std.Collections.Vector as V
+use Murmur.Model
+use Murmur.Event (Event, eventOf)
+use Murmur.Command
+use Murmur.Intent (Intent, intentBits)
+
+fun parsed (text : String) : Json = match J.parse text with | Ok j -> j | Err _ -> J.jNull ()
+
+def messageJson : Json =
+  parsed
+    "{\"id\":\"10\",\"channel_id\":\"20\",\"guild_id\":\"30\",\"content\":\"hi <@40>\",\"timestamp\":\"2026-12-05T00:00:00Z\",\"author\":{\"id\":\"50\",\"username\":\"ann\",\"global_name\":\"Ann\",\"bot\":false},\"mentions\":[{\"id\":\"40\",\"username\":\"bob\"}],\"embeds\":[{\"title\":\"T\",\"color\":255,\"fields\":[{\"name\":\"a\",\"value\":\"b\",\"inline\":true}]}],\"message_reference\":{\"message_id\":\"9\"},\"some_new_field\":1}"
+
+@test fun aMessage () =
+  let (m : Message) = messageOf messageJson in
+  let a = assertEq (m.id, m.channelId, m.guildId) ("10", "20", Just "30") "ids" in
+  let b = assertEq m.content "hi <@40>" "content" in
+  let c = assertEq (displayName m.author, m.author.username) ("Ann", "ann") "author" in
+  let d = assertEq (V.map (\(u : User) -> u.id) m.mentions) ["40"] "mentions" in
+  let e = assertEq m.replyTo (Just "9") "a reply" in
+  let f =
+    assertEq
+      (V.map (\(x : Embed) -> (x.title, x.color, V.len x.fields)) m.embeds)
+      [("T", 255, 1)]
+      "embeds"
+  in assertEq (J.get "some_new_field" m.raw) (Just (J.jInt 1)) "what it does not name, in raw"
+
+@test fun anEventByName () =
+  let a =
+    assertTrue
+      (match eventOf "MESSAGE_CREATE" messageJson with
+       | Event.MessageCreate _ -> True
+       | _ -> False)
+      "a message"
+  in
+  let b =
+    assertEq
+      (eventOf "MESSAGE_DELETE" messageJson)
+      (Event.MessageDelete "10" "20" (Just "30"))
+      "a deletion"
+  in assertEq
+       (eventOf "TYPING_START" (J.jObject []))
+       (Event.Other "TYPING_START" (J.jObject []))
+       "anything else"
+
+@test fun contentAsSent () =
+  let c =
+    text "pong"
+      |> withEmbed (embed |> withTitle "T" |> withColor 0x57F287 |> withField "a" "b" False)
+      |> replyingTo "9"
+  in
+  let j = contentJson c in
+  let a = assertEq (J.get "content" j) (Just (J.jString "pong")) "the text" in
+  let b =
+    assertEq (J.path ["message_reference", "message_id"] j) (Just (J.jString "9")) "the reply"
+  in
+  let d = assertEq (J.path ["allowed_mentions", "parse"] j) (Just (J.jArray [])) "pinging no one" in
+  let e = assertEq (J.get "flags" j) None "not ephemeral" in
+  let f =
+    assertEq (J.get "flags" (contentJson (ephemeral (text "x")))) (Just (J.jInt 64)) "ephemeral"
+  in
+  let g = assertEq (J.get "allowed_mentions" (contentJson (pinging (text "x")))) None "pinging" in
+  assertEq
+    (J.render (embedJson (embed |> withTitle "T" |> withColor 0x57F287 |> withField "a" "b" False)))
+    "{\"title\":\"T\",\"color\":5763719,\"fields\":[{\"name\":\"a\",\"value\":\"b\",\"inline\":false}]}"
+    "an embed"
+
+def echo : Command =
+  slash "echo" "Says it back" (\ctx i args -> ())
+    |> withOption (stringOption "text" "What to say" |> required)
+    |> withOption
+      (integerOption "times" "How often" |> choice "once" (J.jInt 1) |> choice "twice" (J.jInt 2))
+    |> withOption (userOption "to" "Who to")
+
+@test fun aCommandAsRegistered () =
+  assertEq
+    (J.render (commandJson echo))
+    "{\"name\":\"echo\",\"description\":\"Says it back\",\"type\":1,\"options\":[{\"type\":3,\"name\":\"text\",\"description\":\"What to say\",\"required\":true},{\"type\":4,\"name\":\"times\",\"description\":\"How often\",\"required\":false,\"choices\":[{\"name\":\"once\",\"value\":1},{\"name\":\"twice\",\"value\":2}]},{\"type\":6,\"name\":\"to\",\"description\":\"Who to\",\"required\":false}]}"
+    "JSON"
+
+def used : Json =
+  parsed
+    "{\"id\":\"1\",\"application_id\":\"2\",\"type\":2,\"token\":\"t\",\"channel_id\":\"3\",\"guild_id\":\"4\",\"member\":{\"user\":{\"id\":\"5\",\"username\":\"ann\"}},\"data\":{\"name\":\"echo\",\"options\":[{\"name\":\"text\",\"type\":3,\"value\":\"hello\"},{\"name\":\"times\",\"type\":4,\"value\":2},{\"name\":\"to\",\"type\":6,\"value\":\"77\"},{\"name\":\"extra\",\"type\":3,\"value\":\"?\"}]}}"
+
+@test fun anInteractionsArguments () =
+  let (i : Interaction) = interactionOf used in
+  let a =
+    assertEq
+      (i.kind, i.name, i.user.id, i.guildId)
+      (InteractionKind.Command, "echo", "5", Just "4")
+      "the interaction"
+  in
+  let args = argsOf echo i in
+  let b = assertEq (argText "text" args) (Just "hello") "a string" in
+  let c = assertEq (argInt "times" args) (Just 2) "an integer" in
+  let d = assertEq (argId "to" args) (Just "77") "a user" in
+  let e = assertEq (argText "times" args) None "not a string" in
+  let f = assertEq (argText "extra" args) None "not declared" in
+  assertTrue (V.len args == 3) "three"
+
+@test fun intents () =
+  assertEq
+    (intentBits [Intent.Guilds, Intent.GuildMessages, Intent.MessageContent])
+    (1 + 512 + 32768)
+    "their bits"

@@ -1,0 +1,361 @@
+-- What Discord's objects are, as far as a bot usually looks: users,
+-- messages, channels, guilds, embeds and interactions, each read from its
+-- JSON with what it does not name kept in `raw`.
+--
+-- An id -- a snowflake -- is a `String`, as Discord sends it: a 64-bit
+-- number that JavaScript could not hold.
+
+use Std.Json as J
+use Std.Json (Json)
+use Std.Maybe as M
+use Std.Collections.Vector as V
+use Murmur.Decode (
+  field, str, optStr, int, bool, list, obj, strs, object, nonEmpty, string, integer, boolean
+)
+use Murmur.Secret as Secret
+use Murmur.Secret (Token)
+
+-- A snowflake.
+@pub type Id = String
+
+-- --- users -------------------------------------------------------------------
+
+@derive(Debug, PartialEq)
+@pub record User = {
+  id : Id,
+  username : String,
+  -- The name shown, where the user has set one; otherwise "".
+  globalName : String,
+  bot : Bool,
+  raw : Json
+}
+
+@pub fun userOf (v : Json) : User =
+  User {
+    id = str "id" v,
+    username = str "username" v,
+    globalName = str "global_name" v,
+    bot = bool "bot" v,
+    raw = v
+  }
+
+-- How a user is mentioned in a message: `<@id>`.
+@pub fun mention (u : User) : String = "<@${u.id}>"
+
+-- The name to call a user by: the global name if there is one.
+@pub fun displayName (u : User) : String = if u.globalName == "" then u.username else u.globalName
+
+-- --- embeds ------------------------------------------------------------------
+
+-- A rich embed. Build one with `embed` and the `with…` functions:
+--
+--   embed |> withTitle "Status" |> withDescription "All good" |> withColor 0x57F287
+--         |> withField "Uptime" "3 days" True
+@derive(Debug, PartialEq)
+@pub record Embed = {
+  title : String,
+  description : String,
+  url : String,
+  color : Int,
+  fields : [EmbedField],
+  footer : String,
+  image : String,
+  thumbnail : String,
+  author : String,
+  -- An ISO 8601 timestamp, or "".
+  timestamp : String
+}
+
+@derive(Debug, PartialEq)
+@pub record EmbedField = {
+  name : String,
+  value : String,
+  inline : Bool
+}
+
+-- An embed with nothing in it.
+@pub def embed : Embed =
+  Embed {
+    title = "",
+    description = "",
+    url = "",
+    color = 0 - 1,
+    fields = [],
+    footer = "",
+    image = "",
+    thumbnail = "",
+    author = "",
+    timestamp = ""
+  }
+
+@pub fun withTitle (t : String) (e : Embed) : Embed = { e | title = t }
+
+@pub fun withDescription (d : String) (e : Embed) : Embed = { e | description = d }
+
+@pub fun withUrl (u : String) (e : Embed) : Embed = { e | url = u }
+
+-- The colour of the bar down its side, as `0xRRGGBB`.
+@pub fun withColor (c : Int) (e : Embed) : Embed = { e | color = c }
+
+@pub fun withField (name : String) (value : String) (inline : Bool) (e : Embed) : Embed =
+  { e | fields = V.pushBack e.fields (EmbedField { name, value, inline }) }
+
+@pub fun withFooter (f : String) (e : Embed) : Embed = { e | footer = f }
+
+@pub fun withImage (url : String) (e : Embed) : Embed = { e | image = url }
+
+@pub fun withThumbnail (url : String) (e : Embed) : Embed = { e | thumbnail = url }
+
+@pub fun withAuthor (name : String) (e : Embed) : Embed = { e | author = name }
+
+@pub fun withTimestamp (iso : String) (e : Embed) : Embed = { e | timestamp = iso }
+
+fun named (key : String) (value : String) : Maybe Json =
+  if value == "" then None else Just (J.jObject [(key, J.jString value)])
+
+-- An embed as Discord takes it.
+@pub fun embedJson (e : Embed) : Json =
+  object [
+    ("title", nonEmpty e.title),
+    ("description", nonEmpty e.description),
+    ("url", nonEmpty e.url),
+    ("color", if e.color < 0 then None else integer e.color),
+    ("timestamp", nonEmpty e.timestamp),
+    ("footer", named "text" e.footer),
+    ("image", named "url" e.image),
+    ("thumbnail", named "url" e.thumbnail),
+    ("author", named "name" e.author),
+    (
+      "fields",
+      if V.isEmpty e.fields then None
+      else
+        Just
+          (J.jArray
+             (V.map
+                (\(f : EmbedField) ->
+                  J.jObject [
+                    ("name", J.jString f.name),
+                    ("value", J.jString f.value),
+                    ("inline", J.jBool f.inline)
+                  ])
+                e.fields))
+    )
+  ]
+
+@pub fun embedOf (v : Json) : Embed =
+  Embed {
+    title = str "title" v,
+    description = str "description" v,
+    url = str "url" v,
+    color = M.unwrapOr (0 - 1) (M.andThen J.asInt (field "color" v)),
+    fields =
+      V.map
+        (\f -> EmbedField { name = str "name" f, value = str "value" f, inline = bool "inline" f })
+        (list "fields" v),
+    footer = str "text" (obj "footer" v),
+    image = str "url" (obj "image" v),
+    thumbnail = str "url" (obj "thumbnail" v),
+    author = str "name" (obj "author" v),
+    timestamp = str "timestamp" v
+  }
+
+-- --- messages ----------------------------------------------------------------
+
+@derive(Debug, PartialEq)
+@pub record Message = {
+  id : Id,
+  channelId : Id,
+  -- `None` in a direct message.
+  guildId : Maybe Id,
+  author : User,
+  content : String,
+  embeds : [Embed],
+  -- The users it mentions.
+  mentions : [User],
+  -- The message this one replies to, where it does.
+  replyTo : Maybe Id,
+  timestamp : String,
+  raw : Json
+}
+
+@pub fun messageOf (v : Json) : Message =
+  Message {
+    id = str "id" v,
+    channelId = str "channel_id" v,
+    guildId = optStr "guild_id" v,
+    author = userOf (obj "author" v),
+    content = str "content" v,
+    embeds = V.map embedOf (list "embeds" v),
+    mentions = V.map userOf (list "mentions" v),
+    replyTo = optStr "message_id" (obj "message_reference" v),
+    timestamp = str "timestamp" v,
+    raw = v
+  }
+
+-- What a bot sends: text, embeds, and how it goes. Build one with `text` or
+-- `embeds` and the `with…` functions:
+--
+--   text "pong" |> ephemeral
+--   embeds [embed |> withTitle "Hi"] |> withText "also this"
+@derive(Debug, PartialEq)
+@pub record Content = {
+  text : String,
+  embeds : [Embed],
+  -- Seen only by the user an interaction came from.
+  ephemeral : Bool,
+  -- Whether mentions in it ping anyone. Off by default: a bot that echoes
+  -- what it is sent should not be made to ping @everyone.
+  pings : Bool,
+  -- The message this replies to.
+  replyTo : Maybe Id,
+  tts : Bool
+}
+
+-- A message of `t`.
+@pub fun text (t : String) : Content =
+  Content { text = t, embeds = [], ephemeral = False, pings = False, replyTo = None, tts = False }
+
+-- A message of embeds.
+@pub fun embeds (es : [Embed]) : Content = { (text "") | embeds = es }
+
+@pub fun withText (t : String) (c : Content) : Content = { c | text = t }
+
+@pub fun withEmbed (e : Embed) (c : Content) : Content = { c | embeds = V.pushBack c.embeds e }
+
+@pub fun ephemeral (c : Content) : Content = { c | ephemeral = True }
+
+-- Let the mentions in it ping who they name.
+@pub fun pinging (c : Content) : Content = { c | pings = True }
+
+@pub fun replyingTo (id : Id) (c : Content) : Content = { c | replyTo = Just id }
+
+-- The flag that makes a message ephemeral.
+def ephemeralFlag : Int = 64
+
+-- Content as a message create or edit body takes it.
+@pub fun contentJson (c : Content) : Json =
+  object [
+    ("content", string c.text),
+    ("embeds", Just (J.jArray (V.map embedJson c.embeds))),
+    ("tts", if c.tts then boolean True else None),
+    ("flags", if c.ephemeral then integer ephemeralFlag else None),
+    ("allowed_mentions", if c.pings then None else Just (J.jObject [("parse", J.jArray [])])),
+    (
+      "message_reference",
+      match c.replyTo with
+      | Just id ->
+          Just (J.jObject [("message_id", J.jString id), ("fail_if_not_exists", J.jBool False)])
+      | None -> None
+    )
+  ]
+
+-- --- channels and guilds -----------------------------------------------------
+
+@derive(Debug, PartialEq)
+@pub record Channel = {
+  id : Id,
+  -- Discord's channel type: 0 a text channel, 1 a DM, 2 voice, 4 a
+  -- category, 5 announcements, 11 a thread, 15 a forum...
+  kind : Int,
+  guildId : Maybe Id,
+  name : String,
+  topic : String,
+  raw : Json
+}
+
+@pub fun channelOf (v : Json) : Channel =
+  Channel {
+    id = str "id" v,
+    kind = int "type" v,
+    guildId = optStr "guild_id" v,
+    name = str "name" v,
+    topic = str "topic" v,
+    raw = v
+  }
+
+@derive(Debug, PartialEq)
+@pub record Guild = {
+  id : Id,
+  name : String,
+  ownerId : Id,
+  -- Whether Discord says it cannot be reached just now (`unavailable`).
+  unavailable : Bool,
+  raw : Json
+}
+
+@pub fun guildOf (v : Json) : Guild =
+  Guild {
+    id = str "id" v,
+    name = str "name" v,
+    ownerId = str "owner_id" v,
+    unavailable = bool "unavailable" v,
+    raw = v
+  }
+
+-- --- interactions ------------------------------------------------------------
+
+-- What started an interaction.
+@derive(Debug, PartialEq)
+@pub data InteractionKind
+  = Ping
+  | Command
+  | Component
+  | Autocomplete
+  | Modal
+  | Unknown Int
+
+@pub fun interactionKind (n : Int) : InteractionKind =
+  match n with
+  | 1 -> InteractionKind.Ping
+  | 2 -> InteractionKind.Command
+  | 3 -> InteractionKind.Component
+  | 4 -> InteractionKind.Autocomplete
+  | 5 -> InteractionKind.Modal
+  | _ -> InteractionKind.Unknown n
+
+-- A slash command used, a button pressed: what Discord sends as
+-- INTERACTION_CREATE. Its token, which answers it for fifteen minutes, is a
+-- `Token` and shows as one; `raw` has it taken out.
+@derive(Debug, PartialEq)
+@pub record Interaction = {
+  id : Id,
+  applicationId : Id,
+  kind : InteractionKind,
+  token : Token,
+  guildId : Maybe Id,
+  channelId : Id,
+  -- Who used it: the member's user in a guild, the user in a DM.
+  user : User,
+  -- The command's name, for a command.
+  name : String,
+  -- The options it was given, as Discord sent them: `Murmur.Command`
+  -- reads them by the command's declaration.
+  options : [Json],
+  raw : Json
+}
+
+@pub fun interactionOf (v : Json) : Interaction =
+  let d = obj "data" v in
+  let member = obj "member" v in
+  let who =
+    match field "user" member with
+    | Just u -> u
+    | None -> obj "user" v
+  in Interaction {
+       id = str "id" v,
+       applicationId = str "application_id" v,
+       kind = interactionKind (int "type" v),
+       token = Secret.token (str "token" v),
+       guildId = optStr "guild_id" v,
+       channelId = str "channel_id" v,
+       user = userOf who,
+       name = str "name" d,
+       options = list "options" d,
+       raw = without "token" v
+     }
+
+-- `v` without its field `key`.
+fun without (key : String) (v : Json) : Json =
+  match J.asObject v with
+  | Just fields -> J.jObject (V.filter (\f -> match f with | (k, _) -> k != key) fields)
+  | None -> v

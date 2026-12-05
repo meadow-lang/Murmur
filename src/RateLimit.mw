@@ -1,0 +1,189 @@
+-- Discord's rate limits, kept as a value: what a request has to wait for,
+-- and what each response says about the next.
+--
+-- Discord limits requests in **buckets**. Which bucket a route is in comes
+-- back in `X-RateLimit-Bucket`, and how much of it is left in
+-- `X-RateLimit-Remaining` and `X-RateLimit-Reset-After`. A bucket is also
+-- split by its route's major parameter -- the channel, the guild, or the
+-- webhook -- so two channels' messages are limited apart. Over all of them
+-- is the **global** limit, fifty requests a second, and a 429 that says
+-- `global` stops every route until it passes.
+--
+-- Nothing here reads a clock or waits. `acquire` and `observe` take the
+-- time as an argument and answer the next state, so a caller keeps it where
+-- several threads can share it -- `Murmur.Rest` keeps it in a `TVar` -- and
+-- the tests can say exactly what happens when.
+
+use Std.String as S
+use Std.Collections.Vector as V
+use Std.Collections.HashMap as H
+use Std.Collections.HashMap (HashMap)
+use Std.Maybe as M
+
+-- What is known of one bucket: how many requests are left in it, and when
+-- (in milliseconds, by the caller's clock) it fills again.
+@derive(Debug, PartialEq)
+@pub record Bucket = {
+  remaining : Int,
+  resetAt : Int
+}
+
+@derive(Debug, PartialEq)
+@pub record Limits = {
+  -- A route's bucket, as Discord named it.
+  routes : HashMap String String,
+  -- Each bucket, by its name and major parameter.
+  buckets : HashMap String Bucket,
+  -- No request before this, after a global 429.
+  globalUntil : Int,
+  -- The second the global limit is being counted in, and the count.
+  windowStart : Int,
+  windowCount : Int,
+  perSecond : Int
+}
+
+-- Nothing known yet, and Discord's global limit of fifty a second.
+@pub def fresh : Limits =
+  Limits {
+    routes = H.empty,
+    buckets = H.empty,
+    globalUntil = 0,
+    windowStart = 0,
+    windowCount = 0,
+    perSecond = 50
+  }
+
+-- --- routes ------------------------------------------------------------------
+
+-- The route a request is on: its method and its path with each id but the
+-- major parameter's replaced. `DELETE /channels/1/messages/2` is
+-- "DELETE /channels/1/messages/:id".
+@pub fun routeOf (method : String) (path : String) : String =
+  let segs = S.split "/" (pathOnly path) in
+  let kept = V.map (\i -> segment segs i) (V.range 0 (V.len segs)) in
+  "${method} ${S.join "/" kept}"
+
+fun pathOnly (path : String) : String =
+  match S.indexOf "?" path with
+  | Just i -> S.take path i
+  | None -> path
+
+fun segment (segs : [String]) (i : Int) : String =
+  let s = V.getOr "" segs i in
+  let before = V.getOr "" segs (i - 1) in
+  let twoBefore = V.getOr "" segs (i - 2) in
+  if before == "channels" or before == "guilds" or before == "webhooks" then s
+  else if twoBefore == "webhooks" then s
+  else if twoBefore == "interactions" then ":token"
+  else if isId s then ":id"
+  else s
+
+fun isId (s : String) : Bool =
+  S.byteLength s > 0 and V.all (\c -> c >= '0' and c <= '9') (S.chars s)
+
+-- The major parameter of a path: the channel, guild or webhook it is about,
+-- or "".
+@pub fun majorOf (path : String) : String =
+  let segs = S.split "/" (pathOnly path) in
+  let rec go i =
+    if i + 1 >= V.len segs then ""
+    else
+      let s = V.getOr "" segs i in
+      if s == "channels" or s == "guilds" or s == "webhooks" then "${s}/${V.getOr "" segs (i + 1)}"
+      else go (i + 1)
+  in go 0
+
+-- The key a route's bucket is kept under: Discord's name for the bucket and
+-- the major parameter, or the route itself until Discord has named it.
+fun bucketKey (l : Limits) (route : String) (major : String) : String =
+  match H.lookup route l.routes with
+  | Just name -> "${name}:${major}"
+  | None -> "${route}:${major}"
+
+-- --- before a request --------------------------------------------------------
+
+-- Whether a request on `route` may go at `now`: `(0, after)` if it may, the
+-- request counted; `(ms, l)` if it has to wait that long first and ask
+-- again.
+@pub fun acquire (l : Limits) (route : String) (major : String) (now : Int) : (Int, Limits) =
+  let l = if now >= l.windowStart + 1000 then { l | windowStart = now, windowCount = 0 } else l in
+  let key = bucketKey l route major in
+  if now < l.globalUntil then (l.globalUntil - now, l)
+  else if l.windowCount >= l.perSecond then (l.windowStart + 1000 - now, l)
+  else
+    match H.lookup key l.buckets with
+    | Just (b : Bucket) ->
+        if b.remaining <= 0 and now < b.resetAt then (b.resetAt - now, l)
+        else
+          let left = if now >= b.resetAt then b.remaining else b.remaining - 1 in
+          (
+            0,
+            {
+              l | buckets = H.insert key { b | remaining = left } l.buckets,
+              windowCount = l.windowCount + 1
+            }
+          )
+    | None -> (0, { l | windowCount = l.windowCount + 1 })
+
+-- --- after a response --------------------------------------------------------
+
+-- The first header of that name, whatever its case.
+fun header (name : String) (headers : [(String, String)]) : Maybe String =
+  let want = S.toLower name in
+  M.map snd (V.find (\h -> S.toLower (fst h) == want) headers)
+
+-- Seconds, as Discord writes them ("1.25"), in milliseconds, rounded up.
+@pub fun secondsText (t : String) : Maybe Int =
+  let s = S.trim t in
+  match S.indexOf "." s with
+  | None -> M.map (\n -> n * 1000) (S.toInt s)
+  | Just i ->
+      (let whole = if i == 0 then Just 0 else S.toInt (S.take s i) in
+       let frac = S.take (S.drop s (i + 1) ++ "000") 3 in
+       let rest = S.drop s (i + 4) in
+       let up = if V.any (\c -> c != '0') (S.chars rest) then 1 else 0 in
+       match (whole, S.toInt frac) with
+       | (Just w, Just f) -> Just (w * 1000 + f + up)
+       | _ -> None)
+
+-- What a response with `status` and `headers`, to a request on `route`,
+-- says: the route's bucket and what is left of it. For a 429, `retryAfter`
+-- and `global` are what its body said, and where it is global every route
+-- waits.
+@pub fun observe
+    (l : Limits)
+    (route : String)
+    (major : String)
+    (status : Int)
+    (headers : [(String, String)])
+    (retryAfter : Int)
+    (global : Bool)
+    (now : Int)
+    : Limits =
+  let l =
+    match header "X-RateLimit-Bucket" headers with
+    | Just name -> { l | routes = H.insert route name l.routes }
+    | None -> l
+  in
+  let key = bucketKey l route major in
+  let l =
+    match (
+      M.andThen S.toInt (M.map S.trim (header "X-RateLimit-Remaining" headers)),
+      M.andThen secondsText (header "X-RateLimit-Reset-After" headers)
+    ) with
+    | (Just left, Just after) ->
+        {
+          l | buckets = H.insert key (Bucket { remaining = left, resetAt = now + after }) l.buckets
+        }
+    | _ -> l
+  in if status != 429 then l
+     else
+       let wait =
+         if retryAfter > 0 then retryAfter
+         else M.unwrapOr 1000 (M.andThen secondsText (header "Retry-After" headers))
+       in if global or M.map S.toLower (header "X-RateLimit-Global" headers) == Just "true" then
+            { l | globalUntil = max l.globalUntil (now + wait) }
+          else
+            {
+              l | buckets = H.insert key (Bucket { remaining = 0, resetAt = now + wait }) l.buckets
+            }

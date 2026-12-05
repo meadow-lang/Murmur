@@ -1,0 +1,63 @@
+-- Murmur: Discord bots, for Meadow.
+--
+--   use Murmur
+--
+--   def ping : Command =
+--     slash "ping" "Answers pong" (\ctx i args -> let r = respond ctx i (text "pong") in ())
+--
+--   fun main () =
+--     match getEnv "DISCORD_TOKEN" with
+--     | None -> println "set DISCORD_TOKEN"
+--     | Just t ->
+--         match bot t |> withCommands [ping] |> registerGlobally |> run with
+--         | Ok _ -> ()
+--         | Err e -> println (errorMessage e)
+--
+-- A bot is a value: `bot token`, then the `with…` functions -- intents,
+-- commands, a handler for events (`on`, one function of every `Event`; or
+-- `withHandlers`, a record of one per kind). `run` connects it to the
+-- gateway and keeps it there: heartbeats, IDENTIFY and RESUME, a new
+-- connection whenever one ends, until a close code says trying again cannot
+-- help or a handler calls `stop`.
+--
+-- A slash command is a value too, `slash name description run` with its
+-- options; the same value is what is registered with Discord and what an
+-- interaction is dispatched by, its arguments read by the kinds its options
+-- declare.
+--
+-- Every handler is given a `Context`: the REST client, shared by every
+-- handler and keeping to Discord's rate limits, and a way to talk back to
+-- the gateway. The endpoints (`createMessage`, `reply`, `respond`, `defer`,
+-- `followUp`, `getGuild`...) take it first.
+--
+-- The modules underneath are public too: `Murmur.Gateway` is the gateway's
+-- protocol as a pure state machine, `Murmur.RateLimit` the rate limits as a
+-- value, `Murmur.Rest` the HTTP client.
+
+mod Secret
+mod Decode
+@pub mod Model
+@pub mod Event
+@pub mod Intent
+@pub mod RateLimit
+@pub mod Rest
+@pub mod Api
+@pub mod Context
+@pub mod Command
+@pub mod Gateway
+@pub mod Bot
+@cfg(test)
+mod Tests
+
+@pub use Murmur.Bot
+@pub use Murmur.Api
+@pub use Murmur.Model
+@pub use Murmur.Command
+@pub use Murmur.Context
+@pub use Murmur.Event
+@pub use Murmur.Event.Event.*
+@pub use Murmur.Intent (Intent, intentBits, privileged)
+@pub use Murmur.Rest (
+  Rest, Error, errorMessage, rest, restAt, call, callWith, userAgent, apiVersion
+)
+@pub use Murmur.Secret (Token, token, redact)

@@ -1,0 +1,7 @@
+# The commit of github.com/discord/discord-api-spec this package was last
+# checked against, and the API version it speaks. The spec-watch workflow
+# compares this commit with the spec's latest each week; once what changed
+# has been looked at -- and Murmur changed, if it had to be -- move the pin.
+commit 654230017d4f5ee3e6a59a769ffc40cf61001e3f
+date 2026-11-24
+api 10

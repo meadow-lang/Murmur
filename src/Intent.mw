@@ -1,0 +1,73 @@
+-- Gateway intents: which events a bot asks to be sent.
+--
+--   withIntents [Intent.Guilds, Intent.GuildMessages, Intent.MessageContent]
+--
+-- Three are privileged, and have to be switched on for the bot in the
+-- Developer Portal as well: `GuildMembers`, `GuildPresences` and
+-- `MessageContent`. Without `MessageContent` a bot still gets messages, with
+-- their content empty unless it is mentioned in them or sent them.
+
+use Std.Collections.Vector as V
+
+@derive(Debug, PartialEq)
+@pub data Intent
+  = Guilds
+  | GuildMembers
+  | GuildModeration
+  | GuildExpressions
+  | GuildIntegrations
+  | GuildWebhooks
+  | GuildInvites
+  | GuildVoiceStates
+  | GuildPresences
+  | GuildMessages
+  | GuildMessageReactions
+  | GuildMessageTyping
+  | DirectMessages
+  | DirectMessageReactions
+  | DirectMessageTyping
+  | MessageContent
+  | GuildScheduledEvents
+  | AutoModerationConfiguration
+  | AutoModerationExecution
+  | GuildMessagePolls
+  | DirectMessagePolls
+
+use Intent.*
+
+-- The bit an intent is.
+@pub fun intentBit (i : Intent) : Int =
+  match i with
+  | Guilds -> 1
+  | GuildMembers -> 1 << 1
+  | GuildModeration -> 1 << 2
+  | GuildExpressions -> 1 << 3
+  | GuildIntegrations -> 1 << 4
+  | GuildWebhooks -> 1 << 5
+  | GuildInvites -> 1 << 6
+  | GuildVoiceStates -> 1 << 7
+  | GuildPresences -> 1 << 8
+  | GuildMessages -> 1 << 9
+  | GuildMessageReactions -> 1 << 10
+  | GuildMessageTyping -> 1 << 11
+  | DirectMessages -> 1 << 12
+  | DirectMessageReactions -> 1 << 13
+  | DirectMessageTyping -> 1 << 14
+  | MessageContent -> 1 << 15
+  | GuildScheduledEvents -> 1 << 16
+  | AutoModerationConfiguration -> 1 << 20
+  | AutoModerationExecution -> 1 << 21
+  | GuildMessagePolls -> 1 << 24
+  | DirectMessagePolls -> 1 << 25
+
+-- The bits of several, as IDENTIFY sends them.
+@pub fun intentBits (intents : [Intent]) : Int =
+  V.foldl (\acc i -> bitOr acc (intentBit i)) 0 intents
+
+-- Whether an intent has to be switched on in the Developer Portal too.
+@pub fun privileged (i : Intent) : Bool =
+  match i with
+  | GuildMembers -> True
+  | GuildPresences -> True
+  | MessageContent -> True
+  | _ -> False

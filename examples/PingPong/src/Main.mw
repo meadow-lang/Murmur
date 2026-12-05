@@ -1,0 +1,51 @@
+-- PingPong: a bot with two slash commands, and an answer to `!ping`.
+--
+--   DISCORD_TOKEN=… meadow run examples/PingPong
+--
+-- `/ping` answers "pong" at once. `/echo text:…` thinks first -- it defers --
+-- then says the text back. A message "!ping" is replied to; that needs the
+-- Message Content intent switched on for the bot in the Developer Portal.
+--
+-- Global commands can take a while to appear. Set DISCORD_GUILD to a
+-- server's id to register them there instead, where they show at once.
+--
+-- The token is read from the environment and goes nowhere else: not to the
+-- log, not into an error.
+
+use Murmur
+
+def ping : Command =
+  slash "ping" "Answers pong" (\ctx i args -> let r = respond ctx i (text "pong") in ())
+
+def echo : Command =
+  slash "echo" "Says it back" (\ctx i args -> say ctx i (argText "text" args))
+    |> withOption (stringOption "text" "What to say" |> required)
+
+fun say (ctx : Context) (i : Interaction) (what : Maybe String) : () ! Eff =
+  let d = defer ctx i False in
+  let words = match what with | Just w -> w | None -> "nothing" in
+  let f = followUp ctx i (text "you said: ${words}") in
+  ()
+
+fun onMessage (ctx : Context) (m : Message) : () ! Eff =
+  if m.content == "!ping" then (let r = reply ctx m (text "pong") in ()) else ()
+
+fun onReady (ctx : Context) (r : ReadyInfo) : () ! Eff = println "ready as ${r.user.username}"
+
+fun main () =
+  match getEnv "DISCORD_TOKEN" with
+  | None -> println "set DISCORD_TOKEN to the bot's token"
+  | Just t ->
+      (let b =
+         bot t
+           |> withIntents [Intent.Guilds, Intent.GuildMessages, Intent.MessageContent]
+           |> withCommands [ping, echo]
+           |> withHandlers { handlers | ready = onReady, message = onMessage }
+       in
+       let registered =
+         match getEnv "DISCORD_GUILD" with
+         | Just g -> registerIn g b
+         | None -> registerGlobally b
+       in match run registered with
+          | Ok _ -> println "stopped"
+          | Err e -> println (errorMessage e))

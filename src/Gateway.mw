@@ -1,0 +1,246 @@
+-- The gateway's protocol, as a pure state machine: what a bot does about
+-- each thing that happens on its connection.
+--
+-- A connection goes:
+--
+--   connect ──▶ HELLO ──▶ IDENTIFY (or RESUME) ──▶ READY (or RESUMED) ──▶ DISPATCH…
+--                 │
+--                 └─ heartbeat every `heartbeat_interval`, the first after a
+--                    random part of one; each answered by HEARTBEAT_ACK
+--
+-- and things that end it: RECONNECT (op 7), INVALID_SESSION (op 9), a close
+-- code, or a heartbeat sent while the last went unanswered -- a zombie
+-- connection. After each, the bot connects again: to the session's
+-- `resume_gateway_url` to RESUME where that is allowed, so the events
+-- missed are sent again; to the gateway's URL to IDENTIFY afresh where it
+-- is not; or not at all, for a close code that says trying again cannot
+-- help (a bad token, intents not allowed).
+--
+-- `step` takes the session and what happened, and answers the session after
+-- it and what to do: payloads to send, dispatches to hand on, a heartbeat
+-- to start, a reconnect. `Murmur.Bot` carries out the actions; the tests
+-- drive `step` alone.
+
+use Std.Json as J
+use Std.Json (Json)
+use Std.Maybe as M
+use Std.String as S
+use Murmur.Decode (field, int, str)
+use Murmur.Secret (Token, reveal)
+
+-- --- payloads ----------------------------------------------------------------
+
+-- A gateway payload: its opcode, data, sequence number and event name (the
+-- last two for a dispatch only).
+@derive(Debug, PartialEq)
+@pub record Payload = {
+  op : Int,
+  d : Json,
+  s : Maybe Int,
+  t : String
+}
+
+-- A payload from its text, if it is one.
+@pub fun parsePayload (text : String) : Maybe Payload =
+  match J.parse text with
+  | Err _ -> None
+  | Ok v ->
+      (match M.andThen J.asInt (J.get "op" v) with
+       | None -> None
+       | Just op ->
+           Just
+             (Payload {
+                op,
+                d = M.unwrapOr (J.jNull ()) (J.get "d" v),
+                s = M.andThen J.asInt (field "s" v),
+                t = str "t" v
+              }))
+
+-- Opcodes.
+@pub def dispatchOp : Int = 0
+
+@pub def heartbeatOp : Int = 1
+
+@pub def identifyOp : Int = 2
+
+@pub def presenceOp : Int = 3
+
+@pub def resumeOp : Int = 6
+
+@pub def reconnectOp : Int = 7
+
+@pub def invalidSessionOp : Int = 9
+
+@pub def helloOp : Int = 10
+
+@pub def heartbeatAckOp : Int = 11
+
+fun payload (op : Int) (d : Json) : String = J.render (J.jObject [("op", J.jInt op), ("d", d)])
+
+-- --- the session -------------------------------------------------------------
+
+-- What a bot keeps between connections.
+@derive(Debug, PartialEq)
+@pub record Session = {
+  token : Token,
+  intents : Int,
+  -- This connection's shard, of how many.
+  shard : Int,
+  shards : Int,
+  -- The last sequence number dispatched, to resume from and to heartbeat.
+  seq : Maybe Int,
+  -- "" until READY.
+  sessionId : String,
+  resumeUrl : String,
+  -- Milliseconds between heartbeats, from HELLO.
+  interval : Int,
+  -- Whether the last heartbeat was acknowledged.
+  acked : Bool
+}
+
+-- A session not yet begun.
+@pub fun session (t : Token) (intents : Int) (shard : Int) (shards : Int) : Session =
+  Session {
+    token = t, intents, shard, shards, seq = None, sessionId = "", resumeUrl = "", interval = 0,
+    acked = True
+  }
+
+-- Whether a new connection would resume rather than identify.
+@pub fun canResume (s : Session) : Bool = s.sessionId != "" and M.isSome s.seq
+
+-- The session with nothing left to resume.
+@pub fun forget (s : Session) : Session = { s | seq = None, sessionId = "", resumeUrl = "" }
+
+-- --- what happens, and what to do -------------------------------------------
+
+@derive(Debug, PartialEq)
+@pub data Input
+  -- A payload arrived.
+  = Got Payload
+  -- The heartbeat's timer went off.
+  | Beat
+  -- The connection closed: by the gateway, with its code, or under us
+  -- (1006).
+  | Closed Int String
+
+@derive(Debug, PartialEq)
+@pub data Action
+  -- Send this text.
+  = Send String
+  -- Start the heartbeat: every this many milliseconds, the first after a
+  -- random part of one.
+  | StartHeartbeat Int
+  -- Hand this dispatch on, by its name and data.
+  | Emit String Json
+  -- Close this connection and open another: resuming, or identifying
+  -- afresh; after waiting this many milliseconds, at least.
+  | Reconnect Bool Int
+  -- Stop: trying again cannot help.
+  | Stop Int String
+
+use Input.*
+use Action.*
+
+-- The IDENTIFY for `s`.
+@pub fun identify (s : Session) : String =
+  payload
+    identifyOp
+    (J.jObject [
+       ("token", J.jString (reveal s.token)),
+       ("intents", J.jInt s.intents),
+       (
+         "properties",
+         J.jObject [
+           ("os", J.jString "meadow"),
+           ("browser", J.jString "Murmur"),
+           ("device", J.jString "Murmur")
+         ]
+       ),
+       ("shard", J.jArray [J.jInt s.shard, J.jInt s.shards])
+     ])
+
+-- The RESUME for `s`.
+@pub fun resume (s : Session) : String =
+  payload
+    resumeOp
+    (J.jObject [
+       ("token", J.jString (reveal s.token)),
+       ("session_id", J.jString s.sessionId),
+       ("seq", match s.seq with | Just n -> J.jInt n | None -> J.jNull ())
+     ])
+
+-- A heartbeat, with the last sequence number.
+@pub fun heartbeat (s : Session) : String =
+  payload heartbeatOp (match s.seq with | Just n -> J.jInt n | None -> J.jNull ())
+
+-- How long to wait before identifying again after an INVALID_SESSION that
+-- cannot be resumed: Discord asks for one to five seconds.
+@pub def invalidSessionWait : Int = 1000
+
+-- What `s` does about `input`.
+@pub fun step (s : Session) (input : Input) : (Session, [Action]) =
+  match input with
+  | Beat ->
+      if not s.acked then (s, [Reconnect True 0]) else ({ s | acked = False }, [Send (heartbeat s)])
+  | Closed code why -> closed s code why
+  | Got p -> got s p
+
+fun got (s : Session) (p : Payload) : (Session, [Action]) =
+  if p.op == helloOp then
+    (let interval = int "heartbeat_interval" p.d in
+     let hello = { s | interval, acked = True } in
+     (
+       hello,
+       [StartHeartbeat interval, Send (if canResume hello then resume hello else identify hello)]
+     ))
+  else if p.op == heartbeatAckOp then ({ s | acked = True }, [])
+  else if p.op == heartbeatOp then (s, [Send (heartbeat s)])
+  else if p.op == reconnectOp then (s, [Reconnect True 0])
+  else if p.op == invalidSessionOp then
+    (if M.unwrapOr False (J.asBool p.d) then (s, [Reconnect True 0])
+     else (forget s, [Reconnect False invalidSessionWait]))
+  else if p.op == dispatchOp then
+    (let s1 = match p.s with | Just n -> { s | seq = Just n } | None -> s in
+     let s2 =
+       if p.t == "READY" then
+         { s1 | sessionId = str "session_id" p.d, resumeUrl = str "resume_gateway_url" p.d }
+       else s1
+     in (s2, [Emit p.t p.d]))
+  else (s, [])
+
+-- What a close code means: give up, start a new session, or resume.
+@derive(Debug, PartialEq)
+@pub data CloseMeaning = Fatal | Fresh | Resumable
+
+-- Discord's close codes, as its documentation has them.
+@pub fun closeMeaning (code : Int) : CloseMeaning =
+  if code == 4004 or (code >= 4010 and code <= 4014) then CloseMeaning.Fatal
+  else if code == 4007 or code == 4009 then CloseMeaning.Fresh
+  else CloseMeaning.Resumable
+
+-- Why a close code ended a bot, in words.
+@pub fun closeReason (code : Int) : String =
+  match code with
+  | 4004 -> "authentication failed: the token is wrong"
+  | 4010 -> "the shard sent was invalid"
+  | 4011 -> "the bot is in too many guilds for one shard: sharding is required"
+  | 4012 -> "the API version is invalid"
+  | 4013 -> "the intents are invalid"
+  | 4014 ->
+      "a privileged intent was asked for that is not enabled for the bot in the Developer Portal"
+  | _ -> "closed with ${show code}"
+
+fun closed (s : Session) (code : Int) (why : String) : (Session, [Action]) =
+  match closeMeaning code with
+  | CloseMeaning.Fatal -> (s, [Stop code (closeReason code)])
+  | CloseMeaning.Fresh -> (forget s, [Reconnect False 0])
+  | CloseMeaning.Resumable -> (s, [Reconnect True 0])
+
+-- The URL to connect to: the session's resume URL, when resuming and there
+-- is one, or `gateway`; with the version and encoding asked for.
+@pub fun connectUrl (s : Session) (gateway : String) (resuming : Bool) : String =
+  let base = if resuming and s.resumeUrl != "" then s.resumeUrl else gateway in
+  if S.endsWith "/" base then "${base}?v=10&encoding=json" else "${base}/?v=10&encoding=json"
+
+-- The first heartbeat's delay: `jitter` (from 0 up to 1) of an interval.
+@pub fun firstBeat (interval : Int) (jitter : Float) : Int = floor (toFloat interval * jitter)

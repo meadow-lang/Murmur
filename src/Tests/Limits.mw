@@ -1,0 +1,130 @@
+-- Rate limits, by the clock the tests give them.
+
+use Std.Test (assertEq)
+use Murmur.RateLimit (Limits, fresh, routeOf, majorOf, acquire, observe, secondsText)
+
+@test fun routes () =
+  let a =
+    assertEq
+      (routeOf "POST" "/channels/123/messages")
+      "POST /channels/123/messages"
+      "a channel is major"
+  in
+  let b =
+    assertEq
+      (routeOf "DELETE" "/channels/1/messages/2")
+      "DELETE /channels/1/messages/:id"
+      "a message is not"
+  in
+  let c = assertEq (routeOf "GET" "/guilds/9?with_counts=true") "GET /guilds/9" "no query" in
+  let d =
+    assertEq
+      (routeOf "POST" "/interactions/55/abc.def/callback")
+      "POST /interactions/:id/:token/callback"
+      "an interaction's id and token"
+  in
+  let e = assertEq (majorOf "/channels/123/messages/4") "channels/123" "the channel" in
+  let f = assertEq (majorOf "/webhooks/7/tok/messages/@original") "webhooks/7" "the webhook" in
+  assertEq (majorOf "/gateway/bot") "" "none"
+
+@test fun seconds () =
+  let a = assertEq (secondsText "1.25") (Just 1250) "a fraction" in
+  let b = assertEq (secondsText "60") (Just 60000) "whole" in
+  let c = assertEq (secondsText "0.3") (Just 300) "a tenth" in
+  let d = assertEq (secondsText "0.0005") (Just 1) "rounded up" in
+  assertEq (secondsText "soon") None "not a number"
+
+def route : String = "POST /channels/1/messages"
+
+def headers : [(String, String)] =
+  [
+    ("X-RateLimit-Bucket", "abcd"),
+    ("X-RateLimit-Remaining", "1"),
+    ("X-RateLimit-Reset-After", "2.5")
+  ]
+
+fun waitOf (r : (Int, Limits)) : Int = match r with | (w, _) -> w
+
+fun after (r : (Int, Limits)) : Limits = match r with | (_, l) -> l
+
+-- A bucket with one left lets one more through, then holds the next until
+-- it resets.
+@test fun aBucketEmpties () =
+  let l = observe fresh route "channels/1" 200 headers 0 False 1000 in
+  let first = acquire l route "channels/1" 1100 in
+  let second = acquire (after first) route "channels/1" 1200 in
+  let third = acquire (after first) route "channels/1" 3600 in
+  let a = assertEq (waitOf first) 0 "the one left" in
+  let b = assertEq (waitOf second) 2300 "until 3500" in
+  assertEq (waitOf third) 0 "after the reset"
+
+-- Another channel's messages are another bucket.
+@test fun aMajorParameterSplitsABucket () =
+  let l =
+    observe
+      fresh
+      route
+      "channels/1"
+      200
+      [
+        ("X-RateLimit-Bucket", "abcd"),
+        ("X-RateLimit-Remaining", "0"),
+        ("X-RateLimit-Reset-After", "1")
+      ]
+      0
+      False
+      0
+  in
+  let a = assertEq (waitOf (acquire l route "channels/1" 10)) 990 "this channel waits" in
+  assertEq (waitOf (acquire l "POST /channels/2/messages" "channels/2" 10)) 0 "that one does not"
+
+@test fun aRouteFollowsItsBucketsName () =
+  -- Two routes Discord puts in one bucket share it.
+  let l =
+    observe
+      fresh
+      route
+      "channels/1"
+      200
+      [
+        ("X-RateLimit-Bucket", "shared"),
+        ("X-RateLimit-Remaining", "0"),
+        ("X-RateLimit-Reset-After", "1")
+      ]
+      0
+      False
+      0
+  in
+  let l =
+    observe
+      l
+      "PATCH /channels/1/messages/:id"
+      "channels/1"
+      200
+      [("X-RateLimit-Bucket", "shared")]
+      0
+      False
+      0
+  in assertEq
+       (waitOf (acquire l "PATCH /channels/1/messages/:id" "channels/1" 500))
+       500
+       "the other route waits too"
+
+@test fun a429 () =
+  let l = observe fresh route "channels/1" 429 [] 1500 False 100 in
+  let a = assertEq (waitOf (acquire l route "channels/1" 200)) 1400 "the route waits" in
+  assertEq (waitOf (acquire l "GET /guilds/1" "guilds/1" 200)) 0 "others do not"
+
+@test fun aGlobal429 () =
+  let l = observe fresh route "channels/1" 429 [] 2000 True 100 in
+  let a = assertEq (waitOf (acquire l route "channels/1" 200)) 1900 "the route waits" in
+  assertEq (waitOf (acquire l "GET /guilds/1" "guilds/1" 200)) 1900 "and every other"
+
+@test fun theGlobalLimitIsFiftyASecond () =
+  let rec go (l : Limits) n =
+    if n == 0 then l else go (after (acquire l "GET /x" "" 5000)) (n - 1)
+  in
+  let l = go fresh 50 in
+  let a =
+    assertEq (waitOf (acquire l "GET /y" "" 5400)) 600 "the fifty-first waits for the second to end"
+  in assertEq (waitOf (acquire l "GET /y" "" 6000)) 0 "and goes in the next"
